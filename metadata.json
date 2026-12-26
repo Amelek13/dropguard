@@ -1,0 +1,6 @@
+{
+  "name": "DropGuard",
+  "description": "Automated Twitch Drops Chrome extension builder, multi-tab game-lock simulator, and MV3 package exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
