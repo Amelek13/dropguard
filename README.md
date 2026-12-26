@@ -2,7 +2,7 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.1.0)
+## Features (v1.1.1)
 
 - **Multi-Tab Game Locking**: Keep separate Twitch tabs locked to different games with active Drops. Resists raids, streamer category switches, and offline channels by switching back to a live Drops stream for that game.
 - **Language-Agnostic Drops Detection**: Matches Twitch's canonical `DropsEnabled` tag ID as well as localized labels, prioritizing `DropsAktiverat` then `DropsEnabled`.
@@ -56,8 +56,9 @@ DropGuard runs entirely inside your browser with **no external servers, accounts
 - **`alarms`**: Schedule periodic recovery, inventory checks, and cooldown cleanup while the service worker is idle.
 - **`notifications`**: Show optional browser alerts for claimed drops and chat `@mentions`.
 - **`scripting`**: Attach DropGuard helpers to already-open Twitch tabs and optional local studio tabs.
+- **Rate-limit protection**: DropGuard makes no direct API/GQL calls—it only interacts with open Twitch tabs, enforces safe minimum intervals (10m refresh with jitter, 15m checkup, 5m inventory sweep), adds a 60s redirect cooldown (with 5m burst backoff), and pauses polling when tabs are parked.
 - **Host permissions**:
-  - `https://www.twitch.tv/*` and `https://gql.twitch.tv/*` for Drops matching, playback/mute control, Channel Points, and chat `@mention` monitoring.
+  - `https://www.twitch.tv/*` for Drops matching, playback/mute control, Channel Points, and chat `@mention` monitoring.
   - `http://localhost:3000/*` and `http://127.0.0.1:3000/*` strictly for optional live sync when running this studio app locally. The extension's built-in `dashboard.html` works natively inside Chrome without needing the local studio server.
 
 ## Changelog

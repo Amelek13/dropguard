@@ -10,7 +10,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   volumePercent: 1,
   refreshIntervalMin: 20,
   checkupIntervalMin: 60,
-  claimSweepIntervalMin: 3,
+  claimSweepIntervalMin: 5,
   autoClaimEnabled: true,
   notificationsEnabled: true,
   pauseWhenAllClaimableComplete: true,

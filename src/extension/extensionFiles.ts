@@ -30,7 +30,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Locks Twitch tabs to chosen games with active Drops (DropsAktiverat then DropsEnabled), includes a built-in live Dashboard page, auto-claims Drops with Claim Lock/30s cooldown/confirmation, reuses one Inventory tab (no tab spam), auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
@@ -41,7 +41,6 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   ],
   "host_permissions": [
     "https://www.twitch.tv/*",
-    "https://gql.twitch.tv/*",
     "http://localhost:3000/*",
     "http://127.0.0.1:3000/*"
   ],
@@ -232,12 +231,22 @@ const MAX_CLAIM_ATTEMPTS = 3;
 const MAX_LEDGER_ENTRIES = 300;
 const CLAIM_LEDGER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTO_OPEN_INVENTORY_COOLDOWN_MS = 30 * 60 * 1000;
+const INVENTORY_SWEEP_COOLDOWN_MS = 60 * 1000;
+const REDIRECT_COOLDOWN_MS = 60 * 1000;
+const REDIRECT_BURST_LIMIT = 6;
+const REDIRECT_BURST_WINDOW_MS = 10 * 60 * 1000;
+const REDIRECT_BACKOFF_MS = 5 * 60 * 1000;
+const MIN_REFRESH_INTERVAL_MIN = 10;
+const MIN_CHECKUP_INTERVAL_MIN = 15;
+const MIN_INVENTORY_SWEEP_MIN = 5;
 
-// In-memory guards prevent duplicate claim attempts and duplicate inventory tabs
+// In-memory guards prevent duplicate claim attempts, duplicate inventory tabs, and rapid Twitch reloads
 const inFlightClaimLocks = new Map();
 const notificationTabMap = new Map();
+const tabRedirectHistory = new Map();
 let isOpeningInventoryTab = false;
 let lastInventoryAutoOpenAt = 0;
+let lastInventorySweepAt = 0;
 
 const REFRESH_ALARM_PREFIX = "dg-refresh-";
 const CHECKUP_ALARM_PREFIX = "dg-checkup-";
@@ -327,21 +336,42 @@ function directoryUrlForGame(gameName, explicitSlug) {
   return \`https://www.twitch.tv/directory/category/\${slug}?filter=drops\`;
 }
 
-async function scheduleAlarmsForTab(tabId, lock) {
+async function scheduleAlarmsForTab(tabId, lock, options = {}) {
+  const { onlyIfChanged = false } = options;
   const config = await getConfig();
   const refreshName = REFRESH_ALARM_PREFIX + tabId;
   const checkupName = CHECKUP_ALARM_PREFIX + tabId;
 
+  if (onlyIfChanged) {
+    const targetAlarmName =
+      lock.status === "watching"
+        ? refreshName
+        : lock.status === "paused_complete"
+          ? checkupName
+          : "";
+    if (targetAlarmName) {
+      const existing = await chrome.alarms.get(targetAlarmName);
+      if (existing) return;
+    }
+  }
+
   await chrome.alarms.clear(refreshName);
   await chrome.alarms.clear(checkupName);
 
+  // Add slight jitter so multiple locked tabs never reload Twitch at the exact same second
+  const jitterMin = Math.random() * 2;
+
   if (lock.status === "watching") {
+    const refreshMin = Math.max(MIN_REFRESH_INTERVAL_MIN, Number(config.refreshIntervalMin) || 20);
     chrome.alarms.create(refreshName, {
-      periodInMinutes: Math.max(1, Number(config.refreshIntervalMin) || 20),
+      delayInMinutes: refreshMin + jitterMin,
+      periodInMinutes: refreshMin,
     });
   } else if (lock.status === "paused_complete") {
+    const checkupMin = Math.max(MIN_CHECKUP_INTERVAL_MIN, Number(config.checkupIntervalMin) || 60);
     chrome.alarms.create(checkupName, {
-      periodInMinutes: Math.max(5, Number(config.checkupIntervalMin) || 60),
+      delayInMinutes: checkupMin + jitterMin,
+      periodInMinutes: checkupMin,
     });
   }
 }
@@ -393,12 +423,28 @@ async function redirectTabToGameDirectory(tabId, lock, reason) {
   const tabs = await getLockedTabs();
   if (!tabs[tabId]) return;
 
+  const now = Date.now();
+  const current = tabs[tabId];
+  const recentRedirects = (tabRedirectHistory.get(tabId) || []).filter(
+    (ts) => now - ts < REDIRECT_BURST_WINDOW_MS
+  );
+  const minCooldown =
+    recentRedirects.length >= REDIRECT_BURST_LIMIT ? REDIRECT_BACKOFF_MS : REDIRECT_COOLDOWN_MS;
+  const lastRedirectAt = Math.max(current.lastRedirectAt || 0, recentRedirects[recentRedirects.length - 1] || 0);
+
+  if (lastRedirectAt && now - lastRedirectAt < minCooldown) {
+    return;
+  }
+
+  recentRedirects.push(now);
+  tabRedirectHistory.set(tabId, recentRedirects);
+
   const updated = {
-    ...tabs[tabId],
+    ...current,
     status: "recovering",
     lastReason: reason,
-    lastRedirectAt: Date.now(),
-    redirectCount: (tabs[tabId].redirectCount || 0) + 1,
+    lastRedirectAt: now,
+    redirectCount: (current.redirectCount || 0) + 1,
   };
   tabs[tabId] = updated;
   await saveLockedTabs(tabs);
@@ -460,8 +506,13 @@ async function ensureInventoryTabSweep(options = {}) {
     if (Object.keys(lockedTabs).length === 0) return;
   }
 
+  if (!forceOpen && Date.now() - lastInventorySweepAt < INVENTORY_SWEEP_COOLDOWN_MS) {
+    return;
+  }
+
   const existingTab = await findExistingInventoryTab();
   if (existingTab && existingTab.id) {
+    lastInventorySweepAt = Date.now();
     await chrome.storage.local.set({ [STORAGE_KEYS.INVENTORY_TAB_ID]: existingTab.id });
     if (existingTab.discarded) {
       // Wake the single existing inventory tab instead of opening a new one
@@ -568,7 +619,7 @@ async function buildDashboardSnapshot() {
     }));
 
   return {
-    version: chrome.runtime.getManifest().version || "1.1.0",
+    version: chrome.runtime.getManifest().version || "1.1.1",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -603,7 +654,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   const config = await getConfig();
   await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: config });
   chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
-    periodInMinutes: Math.max(1, Number(config.claimSweepIntervalMin) || 3),
+    periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(config.claimSweepIntervalMin) || 5),
   });
   await enforceGuardsOnAllLockedTabs();
   await injectIntoExistingTwitchTabs();
@@ -618,6 +669,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   const tabs = await getLockedTabs();
+  tabRedirectHistory.delete(tabId);
   if (tabs[tabId]) {
     delete tabs[tabId];
     await saveLockedTabs(tabs);
@@ -792,12 +844,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const { isLive, gameMatches, hasDropsTag, channel, detectedGame, reason } = message;
 
       if (isLive && gameMatches && hasDropsTag) {
+        const prevStatus = lock.status;
         lock.status = "watching";
         lock.channel = channel || lock.channel;
         lock.lastReason = \`Watching \${channel} (\${detectedGame})\`;
         tabs[tabId] = lock;
         await saveLockedTabs(tabs);
-        await scheduleAlarmsForTab(tabId, lock);
+        await scheduleAlarmsForTab(tabId, lock, { onlyIfChanged: prevStatus === "watching" });
         await applyTabGuardFlags(tabId, lock);
         sendResponse({ ok: true, managed: true, action: "KEEP_WATCHING" });
         return;
@@ -1406,7 +1459,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const next = { ...current, ...(message.config || {}) };
       await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
       chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
-        periodInMinutes: Math.max(1, Number(next.claimSweepIntervalMin) || 3),
+        periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(next.claimSweepIntervalMin) || 5),
       });
       await enforceGuardsOnAllLockedTabs();
       // Push updated config to active Twitch tabs immediately
@@ -1476,6 +1529,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   let lastPointsClaimAt = 0;
   let inventoryFollowUpTimer = null;
   let isInventoryScanning = false;
+  let lastInventoryScanAt = 0;
   let extensionInvalidated = false;
   let lastBannerSignature = "";
   const intervalIds = [];
@@ -1845,7 +1899,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   function autoClaimChannelPointsIfPresent() {
     if (!currentConfig.autoClaimChannelPoints) return;
     if (isDirectoryCategoryPage() || location.pathname.startsWith("/drops/inventory")) return;
-    if (Date.now() - lastPointsClaimAt < 4000) return;
+    if (Date.now() - lastPointsClaimAt < 8000) return;
 
     const bonusIcon =
       document.querySelector('[data-test-selector="community-points-summary"] button .claimable-bonus__icon') ||
@@ -2361,8 +2415,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
-    // Prevent double-clicking immediately while navigation is already underway
-    if (Date.now() - lastPickAttemptAt < 3500) return;
+    // Prevent rapid relaunch attempts while navigation is underway
+    if (Date.now() - lastPickAttemptAt < 6000) return;
 
     ensureDirectoryObserver();
 
@@ -2381,7 +2435,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (pool.length === 0) {
       // If user landed on the category without ?filter=drops, navigate to ?filter=drops
-      if (!onDropsFilteredUrl && Date.now() - pageEnteredAt > 1500) {
+      if (!onDropsFilteredUrl && Date.now() - pageEnteredAt > 3000) {
         const nextUrl = new URL(location.href);
         nextUrl.searchParams.set("filter", "drops");
         lastPickAttemptAt = Date.now();
@@ -2762,9 +2816,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   }
 
-  async function scanAndClaimInventory() {
+  async function scanAndClaimInventory(force = false) {
+    if (!isExtensionAlive()) return;
     if (!location.pathname.startsWith("/drops/inventory")) return;
     if (isInventoryScanning) return;
+    if (!force && Date.now() - lastInventoryScanAt < 15000) return;
+    lastInventoryScanAt = Date.now();
     isInventoryScanning = true;
 
     try {
@@ -2795,7 +2852,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         inventoryFollowUpTimer = window.setTimeout(() => {
           inventoryFollowUpTimer = null;
           if (!isExtensionAlive()) return;
-          scanAndClaimInventory();
+          scanAndClaimInventory(true);
         }, 2200);
       }
 
@@ -3107,7 +3164,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   chrome.runtime.onMessage.addListener((message) => {
     if (message.type === "DROPGUARD_SCAN_INVENTORY") {
-      scanAndClaimInventory();
+      scanAndClaimInventory(true);
     } else if (message.type === "DROPGUARD_RECHECK_NOW") {
       bootstrap();
     } else if (message.type === "DROPGUARD_SET_PAUSED") {
@@ -3177,7 +3234,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (isDirectoryCategoryPage() || location.pathname.startsWith("/drops/inventory")) return;
       autoClaimChannelPointsIfPresent();
       ensureChatMentionObserver();
-    }, 3000)
+    }, 5000)
   );
   intervalIds.push(
     setInterval(() => {
@@ -3188,7 +3245,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } else {
         evaluateChannelPage();
       }
-    }, 6000)
+    }, 15000)
   );
 })();
 `;
@@ -3781,7 +3838,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.1.0";
+      let version = "1.1.1";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -3854,7 +3911,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.1.0",
+    version: chrome.runtime.getManifest().version || "1.1.1",
   });
 })();
 `,
@@ -3876,7 +3933,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.1.0</span>
+          <span id="ext-version" class="brand-ver">v1.1.1</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -4786,7 +4843,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.1.0");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.1.1");
     const cfg = snapshot.config || {};
     document.getElementById("preset-summary").textContent =
       "Vol " + (cfg.volumePercent ?? 1) + "% · Refresh " + (cfg.refreshIntervalMin ?? 20) + "m · Checkup " + (cfg.checkupIntervalMin ?? 60) + "m";

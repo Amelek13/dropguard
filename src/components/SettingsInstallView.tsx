@@ -104,7 +104,7 @@ export function SettingsInstallView({
                   value={config.refreshIntervalMin}
                   onChange={(e) =>
                     onUpdateConfig({
-                      refreshIntervalMin: Math.max(5, Number(e.target.value) || 20),
+                      refreshIntervalMin: Math.max(10, Number(e.target.value) || 20),
                     })
                   }
                   className="w-full bg-[#0b0e14] border border-[#232b3a] rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-[#f1f5f9] focus:outline-none focus:border-[#8b5cf6]"

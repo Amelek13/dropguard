@@ -2,6 +2,11 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.1.1
+
+- **Rate-limit & anti-block protection**: Removed unused `https://gql.twitch.tv/*` host permission (zero direct API/GQL fetches), added a 60-second per-tab redirect cooldown with 5-minute backoff after 6 redirects in 10 minutes, enforced safe minimum alarm floors (10m refresh with random tab jitter, 15m checkup, 5m inventory sweep), stopped heartbeats from resetting active refresh alarms, and slowed DOM polling intervals (15s main check, 8s Channel Points cooldown, 6s directory launch cooldown).
+- **Autoplay & stability fixes**: Fixed Chrome autoplay unmute warnings on newly opened streams (`navigator.userActivation` check + muted fallback until first click) and added clean teardown for reloaded extension contexts.
+
 ## v1.1.0
 
 - **Single reusable Inventory tab**: Tracks and reuses one `/drops/inventory` tab instead of repeatedly opening new tabs. Defaults **Auto-open Inventory tab if closed** to off, with a 30-minute cooldown when enabled.
