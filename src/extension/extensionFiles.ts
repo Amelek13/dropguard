@@ -1476,6 +1476,73 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   let lastPointsClaimAt = 0;
   let inventoryFollowUpTimer = null;
   let isInventoryScanning = false;
+  let extensionInvalidated = false;
+  let lastBannerSignature = "";
+  const intervalIds = [];
+
+  function isExtensionAlive() {
+    if (extensionInvalidated) return false;
+    try {
+      const alive = Boolean(typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id);
+      if (!alive) teardownExtensionContext();
+      return alive;
+    } catch {
+      teardownExtensionContext();
+      return false;
+    }
+  }
+
+  function teardownExtensionContext() {
+    if (extensionInvalidated) return;
+    extensionInvalidated = true;
+    while (intervalIds.length > 0) {
+      clearInterval(intervalIds.pop());
+    }
+    if (dirObserver) {
+      dirObserver.disconnect();
+      dirObserver = null;
+    }
+    if (dirRetryTimer) {
+      clearTimeout(dirRetryTimer);
+      dirRetryTimer = null;
+    }
+    if (chatObserver) {
+      chatObserver.disconnect();
+      chatObserver = null;
+    }
+    if (inventoryFollowUpTimer) {
+      clearTimeout(inventoryFollowUpTimer);
+      inventoryFollowUpTimer = null;
+    }
+    try {
+      document.removeEventListener("pointerdown", clearAutoplayBlockOnGesture, { capture: true });
+      document.removeEventListener("keydown", clearAutoplayBlockOnGesture, { capture: true });
+    } catch {}
+  }
+
+  function safeSendMessage(payload, callback) {
+    if (!isExtensionAlive()) return false;
+    try {
+      if (typeof callback === "function") {
+        chrome.runtime.sendMessage(payload, (res) => {
+          try {
+            if (chrome.runtime.lastError) return;
+            callback(res);
+          } catch {
+            teardownExtensionContext();
+          }
+        });
+      } else {
+        chrome.runtime.sendMessage(payload, () => {
+          void chrome.runtime.lastError;
+        });
+      }
+      return true;
+    } catch {
+      teardownExtensionContext();
+      return false;
+    }
+  }
 
   // Client-side Claim Lock & 30s Cooldown mirrors (backed by background.js storage ledger)
   const CLAIM_COOLDOWN_MS = 30000;
@@ -1613,7 +1680,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }, 180);
   }
 
+  let autoplayUnmuteBlocked = false;
+
+  function canUnmuteNow() {
+    if (autoplayUnmuteBlocked) return false;
+    try {
+      if (navigator.userActivation) {
+        return Boolean(navigator.userActivation.hasBeenActive || navigator.userActivation.isActive);
+      }
+    } catch {
+      // Ignore unsupported userActivation API
+    }
+    return true;
+  }
+
+  function clearAutoplayBlockOnGesture() {
+    autoplayUnmuteBlocked = false;
+    if (!currentLock || currentLock.status === "paused_complete") return;
+    const minVolume = Math.max(0.01, Math.min(1, Number(currentConfig.volumePercent || 1) / 100));
+    document.querySelectorAll("video").forEach((video) => {
+      if (video.volume < minVolume - 0.001) video.volume = minVolume;
+      if (video.muted) video.muted = false;
+    });
+  }
+
+  document.addEventListener("pointerdown", clearAutoplayBlockOnGesture, { capture: true, passive: true });
+  document.addEventListener("keydown", clearAutoplayBlockOnGesture, { capture: true, passive: true });
+
   function enforcePlayerAudioAndPauseState() {
+    if (!currentLock) return;
     clickMatureGateIfPresent();
 
     const videos = document.querySelectorAll("video");
@@ -1623,8 +1718,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!video.dataset.dgBound) {
         video.dataset.dgBound = "1";
         video.addEventListener("volumechange", () => {
-          if (currentLock?.status === "paused_complete") return;
-          if (!video.paused && video.muted) video.muted = false;
+          if (!currentLock || currentLock.status === "paused_complete") return;
+          if (!video.paused && video.muted && canUnmuteNow()) {
+            video.muted = false;
+          }
           // Allow any manual volume >= minVolume; only nudge up if dropped below floor (e.g. 0%)
           if (video.volume < minVolume - 0.001) {
             video.volume = minVolume;
@@ -1638,7 +1735,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             } else {
               currentLock.status = "watching";
               currentLock.manualUnpaused = true;
-              chrome.runtime.sendMessage({ type: "DROPGUARD_MANUAL_RESUME" });
+              safeSendMessage({ type: "DROPGUARD_MANUAL_RESUME" });
               renderStatusBanner(
                 \`DropGuard · \${currentLock.gameName} manually resumed (all drops claimed)\`,
                 { actionLabel: "Pause", onAction: () => triggerManualPause() }
@@ -1648,7 +1745,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         });
       }
 
-      if (currentLock && currentLock.status === "paused_complete") {
+      if (currentLock.status === "paused_complete") {
         if (!video.paused) video.pause();
         return;
       }
@@ -1658,11 +1755,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           video.volume = minVolume;
           video.dataset.dgInitialized = "1";
         }
-        video.muted = false;
+        const allowUnmute = canUnmuteNow();
+        video.muted = !allowUnmute;
         const p = video.play();
         if (p && typeof p.catch === "function") {
           p.catch(() => {
-            // If Chrome blocks unmuted autoplay in a newly navigated tab, start muted then retry unmuting
+            // If Chrome blocks unmuted autoplay before user interaction, stay muted without throwing errors
+            autoplayUnmuteBlocked = true;
             video.muted = true;
             video.play().catch(() => {});
           });
@@ -1675,7 +1774,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Only enforce the 1% minimum floor so raising volume manually is never undone
           video.volume = minVolume;
         }
-        if (video.muted) video.muted = false;
+        if (video.muted && canUnmuteNow()) {
+          video.muted = false;
+        }
       }
     });
   }
@@ -1710,7 +1811,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     currentLock.status = "watching";
     currentLock.manualUnpaused = true;
     const onDir = isDirectoryCategoryPage();
-    chrome.runtime.sendMessage({ type: "DROPGUARD_MANUAL_RESUME", fromChannelPlay: !onDir });
+    safeSendMessage({ type: "DROPGUARD_MANUAL_RESUME", fromChannelPlay: !onDir });
     if (onDir) {
       renderStatusBanner(\`DropGuard · Starting a live \${currentLock.gameName} stream...\`);
       lastPickAttemptAt = 0;
@@ -1733,7 +1834,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     currentLock.manualUnpaused = false;
     disconnectDirectoryObserver();
     releaseIdleVideoBuffers();
-    chrome.runtime.sendMessage({ type: "DROPGUARD_MANUAL_PAUSE" });
+    safeSendMessage({ type: "DROPGUARD_MANUAL_PAUSE" });
     renderStatusBanner(
       \`DropGuard · \${currentLock.gameName} paused · parking on category page...\`,
       { actionLabel: "Resume", onAction: () => triggerManualResume() }
@@ -1776,7 +1877,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (claimBtn && !claimBtn.disabled) {
       lastPointsClaimAt = Date.now();
       claimBtn.click();
-      chrome.runtime.sendMessage({
+      safeSendMessage({
         type: "DROPGUARD_POINTS_CLAIMED",
         channel: detectCurrentChannelSlug() || "stream",
       });
@@ -1830,7 +1931,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const login = detectLoggedInTwitchUsername();
     if (login && login !== detectedTwitchLogin) {
       detectedTwitchLogin = login;
-      chrome.runtime.sendMessage({ type: "DROPGUARD_DETECTED_USER", username: login });
+      safeSendMessage({ type: "DROPGUARD_DETECTED_USER", username: login });
     }
     return detectedTwitchLogin;
   }
@@ -1913,7 +2014,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     }
 
-    chrome.runtime.sendMessage({
+    safeSendMessage({
       type: "DROPGUARD_CHAT_MENTION",
       channel,
       sender: sender || "Chat user",
@@ -1953,6 +2054,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .forEach((node) => seenChatNodes.add(node));
 
     chatObserver = new MutationObserver((mutations) => {
+      if (!isExtensionAlive()) return;
       for (const mutation of mutations) {
         mutation.addedNodes.forEach((node) => {
           if (!(node instanceof Element)) return;
@@ -1975,8 +2077,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         statusBannerEl.remove();
         statusBannerEl = null;
       }
+      lastBannerSignature = "";
       return;
     }
+
+    const sig = \`\${text}|\${action?.actionLabel || ""}\`;
+    if (statusBannerEl && lastBannerSignature === sig) {
+      return;
+    }
+    lastBannerSignature = sig;
 
     if (!statusBannerEl) {
       statusBannerEl = document.createElement("div");
@@ -2183,18 +2292,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   function launchStreamCandidate(candidate, tagLabel) {
     lastPickAttemptAt = Date.now();
+    // Disconnect BEFORE mutating the status banner so our own DOM write cannot re-trigger the observer
+    disconnectDirectoryObserver();
     renderStatusBanner(\`DropGuard · Starting \${candidate.channel} for \${currentLock.gameName} (\${tagLabel})\`);
 
-    chrome.runtime.sendMessage({
+    safeSendMessage({
       type: "DROPGUARD_LAUNCHING_STREAM",
       channel: candidate.channel,
       tagLabel,
     });
-
-    if (dirObserver) {
-      dirObserver.disconnect();
-      dirObserver = null;
-    }
 
     // Prefer clicking Twitch's own card link for clean SPA launch, then hard-navigate if unchanged
     const targetUrl = candidate.href;
@@ -2206,6 +2312,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     window.setTimeout(() => {
+      if (!isExtensionAlive()) return;
       if (isDirectoryCategoryPage()) {
         location.assign(targetUrl);
       }
@@ -2213,17 +2320,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   function ensureDirectoryObserver() {
-    if (dirObserver || !document.body) return;
-    dirObserver = new MutationObserver(() => {
+    if (!isExtensionAlive() || dirObserver || !document.body) return;
+    dirObserver = new MutationObserver((mutations) => {
+      if (!isExtensionAlive()) return;
       if (!currentLock || currentLock.status === "paused_complete") return;
       if (!isDirectoryCategoryPage()) {
-        dirObserver.disconnect();
-        dirObserver = null;
+        disconnectDirectoryObserver();
         return;
       }
+      // Ignore mutations caused by DropGuard's own floating banner
+      const hasRelevantMutation = mutations.some((m) => {
+        const target = m.target;
+        if (!statusBannerEl) return true;
+        return target !== statusBannerEl && !statusBannerEl.contains(target);
+      });
+      if (!hasRelevantMutation) return;
       if (dirRetryTimer) return;
       dirRetryTimer = window.setTimeout(() => {
         dirRetryTimer = null;
+        if (!isExtensionAlive()) return;
         handleDirectoryPage();
       }, 450);
     });
@@ -2231,6 +2346,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   function handleDirectoryPage() {
+    if (!isExtensionAlive()) return;
     if (!currentLock) return;
     if (!isDirectoryCategoryPage()) return;
 
@@ -2287,7 +2403,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Reset exclusion list so we never get stuck on an empty list forever
       freshPool = pool;
       currentLock.excludedChannels = [];
-      chrome.runtime.sendMessage({ type: "DROPGUARD_CLEAR_EXCLUDED" });
+      safeSendMessage({ type: "DROPGUARD_CLEAR_EXCLUDED" });
     }
 
     // Sort by preferred tag priority first: DropsAktiverat -> DropsEnabled -> other localized tags -> filter=drops
@@ -2412,15 +2528,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   function sendMessageAsync(payload) {
     return new Promise((resolve) => {
+      if (!isExtensionAlive()) {
+        resolve(null);
+        return;
+      }
       try {
         chrome.runtime.sendMessage(payload, (res) => {
-          if (chrome.runtime.lastError) {
+          try {
+            if (chrome.runtime.lastError) {
+              resolve(null);
+              return;
+            }
+            resolve(res || null);
+          } catch {
+            teardownExtensionContext();
             resolve(null);
-            return;
           }
-          resolve(res || null);
         });
-      } catch (_err) {
+      } catch {
+        teardownExtensionContext();
         resolve(null);
       }
     });
@@ -2668,6 +2794,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (confirmedAny && !inventoryFollowUpTimer) {
         inventoryFollowUpTimer = window.setTimeout(() => {
           inventoryFollowUpTimer = null;
+          if (!isExtensionAlive()) return;
           scanAndClaimInventory();
         }, 2200);
       }
@@ -2768,7 +2895,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const inProgSection = extractInProgressSectionText();
 
-      chrome.runtime.sendMessage({
+      safeSendMessage({
         type: "DROPGUARD_INVENTORY_REPORT",
         report: {
           scannedAt: Date.now(),
@@ -2784,6 +2911,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   function evaluateChannelPage() {
+    if (!isExtensionAlive()) return;
     // Always run inventory claim + pause reporting on /drops/inventory, even on the unlocked background tab!
     if (location.pathname.startsWith("/drops/inventory")) {
       scanAndClaimInventory();
@@ -2866,7 +2994,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ? { actionLabel: "Pause", onAction: () => triggerManualPause() }
           : undefined
       );
-      chrome.runtime.sendMessage({
+      safeSendMessage({
         type: "DROPGUARD_STREAM_STATUS",
         channel,
         detectedGame,
@@ -2885,7 +3013,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     failStreak = 0;
 
-    chrome.runtime.sendMessage({
+    safeSendMessage({
       type: "DROPGUARD_STREAM_STATUS",
       channel,
       detectedGame,
@@ -2897,9 +3025,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   function getDropGuardIconUrl() {
+    if (!isExtensionAlive()) return "";
     try {
       return chrome.runtime.getURL("icons/icon48.png");
     } catch {
+      teardownExtensionContext();
       return "";
     }
   }
@@ -2999,8 +3129,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   });
 
   function bootstrap() {
-    chrome.runtime.sendMessage({ type: "DROPGUARD_GET_TAB_STATE" }, (res) => {
-      if (chrome.runtime.lastError || !res) return;
+    safeSendMessage({ type: "DROPGUARD_GET_TAB_STATE" }, (res) => {
+      if (!res) return;
       currentLock = res.lock;
       currentConfig = { ...currentConfig, ...(res.config || {}) };
       syncLockedTabFavicon();
@@ -3018,29 +3148,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   bootstrap();
-  setInterval(handleUrlChangeIfNeeded, 800);
-  setInterval(syncLockedTabFavicon, 2500);
-  setInterval(() => {
-    // Skip player polling while parked on a category page to minimize CPU & memory
-    if (isDirectoryCategoryPage()) {
-      if (currentLock?.status === "paused_complete") releaseIdleVideoBuffers();
-      return;
-    }
-    enforcePlayerAudioAndPauseState();
-  }, 3000);
-  setInterval(() => {
-    if (isDirectoryCategoryPage() || location.pathname.startsWith("/drops/inventory")) return;
-    autoClaimChannelPointsIfPresent();
-    ensureChatMentionObserver();
-  }, 3000);
-  setInterval(() => {
-    if (location.pathname.startsWith("/drops/inventory")) scanAndClaimInventory();
-    else if (isDirectoryCategoryPage()) {
-      if (currentLock?.status !== "paused_complete") handleDirectoryPage();
-    } else {
-      evaluateChannelPage();
-    }
-  }, 6000);
+  intervalIds.push(
+    setInterval(() => {
+      if (!isExtensionAlive()) return;
+      handleUrlChangeIfNeeded();
+    }, 800)
+  );
+  intervalIds.push(
+    setInterval(() => {
+      if (!isExtensionAlive()) return;
+      syncLockedTabFavicon();
+    }, 2500)
+  );
+  intervalIds.push(
+    setInterval(() => {
+      if (!isExtensionAlive()) return;
+      // Skip player polling while parked on a category page to minimize CPU & memory
+      if (isDirectoryCategoryPage()) {
+        if (currentLock?.status === "paused_complete") releaseIdleVideoBuffers();
+        return;
+      }
+      enforcePlayerAudioAndPauseState();
+    }, 3000)
+  );
+  intervalIds.push(
+    setInterval(() => {
+      if (!isExtensionAlive()) return;
+      if (isDirectoryCategoryPage() || location.pathname.startsWith("/drops/inventory")) return;
+      autoClaimChannelPointsIfPresent();
+      ensureChatMentionObserver();
+    }, 3000)
+  );
+  intervalIds.push(
+    setInterval(() => {
+      if (!isExtensionAlive()) return;
+      if (location.pathname.startsWith("/drops/inventory")) scanAndClaimInventory();
+      else if (isDirectoryCategoryPage()) {
+        if (currentLock?.status !== "paused_complete") handleDirectoryPage();
+      } else {
+        evaluateChannelPage();
+      }
+    }, 6000)
+  );
 })();
 `;
 
@@ -3632,10 +3781,16 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
+      let version = "1.1.0";
+      try {
+        version = chrome.runtime.getManifest().version || version;
+      } catch {
+        // Extension context may have been reloaded
+      }
       postToPage({
         type: "PONG",
         requestId,
-        version: chrome.runtime.getManifest().version || "1.1.0",
+        version,
       });
       pushSnapshot();
       return;
