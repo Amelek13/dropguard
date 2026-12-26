@@ -2,7 +2,7 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.0.10)
+## Features (v1.1.0)
 
 - **Multi-Tab Game Locking**: Keep separate Twitch tabs locked to different games with active Drops. Resists raids, streamer category switches, and offline channels by switching back to a live Drops stream for that game.
 - **Language-Agnostic Drops Detection**: Matches Twitch's canonical `DropsEnabled` tag ID as well as localized labels, prioritizing `DropsAktiverat` then `DropsEnabled`.
@@ -46,3 +46,25 @@ npm run build
 ## Updating After Changes
 
 Re-download **Download Extension (.zip)**, replace the contents of your unpacked folder, and click the reload icon for **DropGuard for Twitch** in `chrome://extensions`.
+
+## Privacy & Permissions
+
+DropGuard runs entirely inside your browser with **no external servers, accounts, analytics, or tracking**. All locked tab state, claimed history, claim locks, and settings stay locally in `chrome.storage.local`.
+
+- **`tabs`**: Manage locked Twitch tabs, mute tab audio, detect inventory tabs, and focus a tab when you click a notification.
+- **`storage`**: Persist your settings, locked game rules, cooldowns, and claim logs locally.
+- **`alarms`**: Schedule periodic recovery, inventory checks, and cooldown cleanup while the service worker is idle.
+- **`notifications`**: Show optional browser alerts for claimed drops and chat `@mentions`.
+- **`scripting`**: Attach DropGuard helpers to already-open Twitch tabs and optional local studio tabs.
+- **Host permissions**:
+  - `https://www.twitch.tv/*` and `https://gql.twitch.tv/*` for Drops matching, playback/mute control, Channel Points, and chat `@mention` monitoring.
+  - `http://localhost:3000/*` and `http://127.0.0.1:3000/*` strictly for optional live sync when running this studio app locally. The extension's built-in `dashboard.html` works natively inside Chrome without needing the local studio server.
+
+## Changelog
+
+See [CHANGELOG.md](./CHANGELOG.md) for release notes.
+
+## License
+
+Released under the [MIT License](./LICENSE) — Copyright © 2026 Amelek13.
+
