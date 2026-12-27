@@ -118,6 +118,9 @@ export interface ExtensionConfig {
   quietHoursStart: string;
   quietHoursEnd: string;
   quietHoursMode: 'silence_only' | 'park_tabs';
+  unloadParkedTabs: boolean;
+  unloadIdleInventoryTab: boolean;
+  liteStreamMode: boolean;
 }
 
 export interface ExtensionFileSpec {

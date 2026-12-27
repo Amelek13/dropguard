@@ -2,6 +2,12 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.4.1
+
+- **Active Tab Unloading (`chrome.tabs.discard`)**: Background parked tabs (completed, manually paused, or Quiet Hours) and the idle `/drops/inventory` tab between sweeps are now actively discarded to free renderer RAM and CPU immediately instead of waiting for Chrome's Memory Saver. Never discards focused/active tabs or waits during post-claim follow-up scans. Both toggles default on in Settings.
+- **Lite Stream Mode**: Injects lightweight CSS on locked active stream tabs only to pause CSS animations and hide heavy below-the-player panels and overlays without touching `<video>` or Drops tracking. Automatically collapses Twitch's chat column when both Channel Points auto-claiming and chat `@mention` alerts are turned off.
+- **Hidden-Tab Dashboard Pause**: Pauses the built-in dashboard's 5-second live polling loop whenever the dashboard tab is hidden, and syncs immediately when you return to it.
+
 ## v1.4.0
 
 - **Watch-Time & Drops Summary**: Tracks local automation stats (`dropguard_stats`) with zero extra requests: drops claimed, Channel Points bonus chests grabbed, redirects recovered, and estimated watch-time hours saved overall and per game, displayed in both the built-in dashboard (`dashboard.html`) and the studio live view.

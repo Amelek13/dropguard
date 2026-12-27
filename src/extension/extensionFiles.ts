@@ -47,6 +47,9 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
       quietHoursStart: config.quietHoursStart || '23:00',
       quietHoursEnd: config.quietHoursEnd || '07:00',
       quietHoursMode: config.quietHoursMode === 'park_tabs' ? 'park_tabs' : 'silence_only',
+      unloadParkedTabs: config.unloadParkedTabs !== false,
+      unloadIdleInventoryTab: config.unloadIdleInventoryTab !== false,
+      liteStreamMode: config.liteStreamMode !== false,
     },
     null,
     2
@@ -55,7 +58,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
@@ -281,6 +284,7 @@ let isOpeningInventoryTab = false;
 let lastInventoryAutoOpenAt = 0;
 let lastInventorySweepAt = 0;
 let lastRotationLaunchAt = 0;
+let lastDropClaimedAt = 0;
 
 const REFRESH_ALARM_PREFIX = "dg-refresh-";
 const CHECKUP_ALARM_PREFIX = "dg-checkup-";
@@ -699,7 +703,26 @@ async function redirectTabToGameDirectory(tabId, lock, reason, kind = "redirect"
   return true;
 }
 
+function isCategoryTabUrl(rawUrl) {
+  const lower = String(rawUrl || "").toLowerCase();
+  return lower.includes("/directory/category/") || lower.includes("/directory/game/");
+}
+
+async function discardTabSafely(tabId) {
+  if (!tabId || !chrome.tabs?.discard) return false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab || tab.active || tab.discarded) return false;
+    await chrome.tabs.discard(tabId);
+    return true;
+  } catch {
+    // Tab may be active, closed, or ineligible for discarding
+    return false;
+  }
+}
+
 async function parkTabOnCategoryPage(targetTabId, lock) {
+  const config = await getConfig();
   const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
   try {
     const tab = await chrome.tabs.get(targetTabId);
@@ -712,6 +735,9 @@ async function parkTabOnCategoryPage(targetTabId, lock) {
       chrome.tabs
         .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: true, lock })
         .catch(() => {});
+      if (config.unloadParkedTabs !== false) {
+        await discardTabSafely(targetTabId);
+      }
     }
   } catch {
     // Tab may have been closed
@@ -946,7 +972,7 @@ async function buildDashboardSnapshot() {
     }));
 
   return {
-    version: chrome.runtime.getManifest().version || "1.4.0",
+    version: chrome.runtime.getManifest().version || "1.4.1",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -983,7 +1009,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.4.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.4.1";
 
   let config;
   if (details?.reason === "update" && Object.keys(existingStored).length > 0) {
@@ -1037,6 +1063,14 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   if (changeInfo.status !== "complete") return;
 
+  if (lock.status === "paused_complete" && isCategoryTabUrl(tab.url)) {
+    const cfg = await getConfig();
+    if (cfg.unloadParkedTabs !== false) {
+      await discardTabSafely(tabId);
+      return;
+    }
+  }
+
   try {
     await chrome.tabs.sendMessage(tabId, { type: "DROPGUARD_RECHECK_NOW" });
   } catch {
@@ -1054,7 +1088,24 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === INVENTORY_SWEEP_ALARM) {
-    await applyQuietHoursSchedule(await getConfig());
+    const cfg = await getConfig();
+    await applyQuietHoursSchedule(cfg);
+    if (cfg.unloadParkedTabs !== false) {
+      const parkedTabs = await getLockedTabs();
+      for (const [idStr, l] of Object.entries(parkedTabs)) {
+        if (l && l.status === "paused_complete") {
+          const id = Number(idStr);
+          try {
+            const info = await chrome.tabs.get(id);
+            if (info && !info.active && !info.discarded && isCategoryTabUrl(info.url)) {
+              await discardTabSafely(id);
+            }
+          } catch {
+            // Tab may already be closed
+          }
+        }
+      }
+    }
     await ensureInventoryTabSweep();
     return;
   }
@@ -1530,6 +1581,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await saveClaimLedger(ledger);
       }
 
+      lastDropClaimedAt = Date.now();
       await recordStatsEvent(gameName || "Unknown", { dropsClaimed: 1 });
       await pushHistory({
         kind: "claimed",
@@ -1889,6 +1941,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               await chrome.tabs.update(id, { url: targetUrl });
             } else if (!tabInfo?.discarded) {
               chrome.tabs.sendMessage(id, { type: "DROPGUARD_SET_PAUSED", paused: true, lock }).catch(() => {});
+              if (config.unloadParkedTabs !== false) {
+                await discardTabSafely(id);
+              }
             }
           } catch {
             // Tab may already be closed
@@ -1925,6 +1980,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       await saveLockedTabs(tabs);
       await advanceGameRotationQueue(report, config, tabs, { bypassCooldown: false });
+      if (
+        config.unloadIdleInventoryTab !== false &&
+        tabId &&
+        !tabs[tabId] &&
+        isInventoryTabUrl(sender.tab?.url) &&
+        Date.now() - lastDropClaimedAt > 12000
+      ) {
+        await discardTabSafely(tabId);
+      }
       sendResponse({ ok: true });
       return;
     }
@@ -2344,7 +2408,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     expirationAlertsEnabled: ${config.expirationAlertsEnabled !== false},
     expirationAlertHours: ${Math.max(1, Math.min(72, Number(config.expirationAlertHours) || 12))},
     prioritizeExpiringCampaigns: ${config.prioritizeExpiringCampaigns !== false},
+    unloadParkedTabs: ${config.unloadParkedTabs !== false},
+    unloadIdleInventoryTab: ${config.unloadIdleInventoryTab !== false},
+    liteStreamMode: ${config.liteStreamMode !== false},
   };
+  const LITE_STYLE_ID = "dropguard-lite-style";
+  let liteChatCollapseAttemptedForChannel = "";
   let statusBannerEl = null;
   let lastObservedUrl = location.href;
   let pageEnteredAt = Date.now();
@@ -2415,6 +2484,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       clearTimeout(inventoryFollowUpTimer);
       inventoryFollowUpTimer = null;
     }
+    try {
+      const styleEl = document.getElementById(LITE_STYLE_ID);
+      if (styleEl) styleEl.remove();
+    } catch {}
     try {
       document.removeEventListener("pointerdown", clearAutoplayBlockOnGesture, { capture: true });
       document.removeEventListener("keydown", clearAutoplayBlockOnGesture, { capture: true });
@@ -3029,6 +3102,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     });
     chatObserver.observe(container, { childList: true, subtree: true });
+  }
+
+  function removeLiteStreamMode() {
+    const existing = document.getElementById(LITE_STYLE_ID);
+    if (existing) existing.remove();
+  }
+
+  function syncLiteStreamMode() {
+    const channel = detectCurrentChannelSlug();
+    const shouldApply =
+      Boolean(currentConfig.liteStreamMode !== false) &&
+      Boolean(currentLock) &&
+      currentLock.status !== "paused_complete" &&
+      Boolean(channel) &&
+      !isDirectoryCategoryPage() &&
+      !location.pathname.startsWith("/drops/inventory");
+
+    if (!shouldApply) {
+      removeLiteStreamMode();
+      return;
+    }
+
+    if (!document.getElementById(LITE_STYLE_ID)) {
+      const styleEl = document.createElement("style");
+      styleEl.id = LITE_STYLE_ID;
+      styleEl.textContent = [
+        "/* DropGuard Lite Stream Mode — never hides video or breaks Drops tracking */",
+        "*, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }",
+        "#live-channel-about-panel, .channel-panels, .extensions-overlay, [data-test-selector=\\"recommended-channel-list\\"], .about-section__actions { display: none !important; }",
+      ].join("\\n");
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+
+    // Only collapse chat when neither Channel Points auto-claiming nor @mention alerts are needed
+    if (
+      !currentConfig.autoClaimChannelPoints &&
+      !currentConfig.chatMentionAlertsEnabled &&
+      liteChatCollapseAttemptedForChannel !== channel
+    ) {
+      const collapseBtn = document.querySelector('[data-a-target="right-column__toggle-collapse-btn"]');
+      const chatInput = document.querySelector('[data-a-target="chat-input"]');
+      if (collapseBtn && chatInput) {
+        liteChatCollapseAttemptedForChannel = channel;
+        collapseBtn.click();
+      }
+    }
   }
 
   function renderStatusBanner(text, action) {
@@ -4264,6 +4383,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     autoClaimChannelPointsIfPresent();
     ensureChatMentionObserver();
     enforcePlayerAudioAndPauseState();
+    syncLiteStreamMode();
 
     if (currentLock.status === "paused_complete") {
       renderStatusBanner(
@@ -4580,9 +4700,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       qualityApplying = false;
       nonAffiliateWaitingForCooldown = false;
       detectedAffiliateRole = "";
+      liteChatCollapseAttemptedForChannel = "";
       resetStallTracking("");
       disconnectChatObserver();
       syncLockedTabFavicon();
+      syncLiteStreamMode();
       if (isDirectoryCategoryPage()) {
         window.setTimeout(handleDirectoryPage, 600);
       } else {
@@ -4631,6 +4753,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!currentLock) {
         renderStatusBanner("");
       }
+      syncLiteStreamMode();
       seedTwitchVolumePreference(currentConfig.volumePercent);
       if (isDirectoryCategoryPage()) {
         handleDirectoryPage();
@@ -5111,6 +5234,9 @@ render();
     <label class="check"><input id="notifyOnce" type="checkbox" /> Notify only once for unlinked-game drops</label>
     <label class="check"><input id="skipPaidSub" type="checkbox" /> Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</label>
     <label class="check"><input id="smartStall" type="checkbox" /> Smart stall detection (recover frozen video or error overlays)</label>
+    <label class="check"><input id="unloadParkedTabs" type="checkbox" /> Unload (discard) parked background tabs to free RAM immediately</label>
+    <label class="check"><input id="unloadIdleInventoryTab" type="checkbox" /> Unload idle Inventory tab between sweeps to save memory</label>
+    <label class="check"><input id="liteStreamMode" type="checkbox" /> Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points &amp; @mentions are off)</label>
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
       <label class="check"><input id="expirationAlerts" type="checkbox" /> Alert once when open drops are ending soon</label>
       <label class="check"><input id="prioritizeExpiring" type="checkbox" /> Prioritize expiring campaigns in the rotation queue</label>
@@ -5207,6 +5333,9 @@ async function load() {
   document.getElementById("notifyOnce").checked = Boolean(cfg.notifyOnceForUnlinked);
   document.getElementById("skipPaidSub").checked = cfg.skipPaidSubCampaigns !== false;
   document.getElementById("smartStall").checked = cfg.smartStallDetection !== false;
+  document.getElementById("unloadParkedTabs").checked = cfg.unloadParkedTabs !== false;
+  document.getElementById("unloadIdleInventoryTab").checked = cfg.unloadIdleInventoryTab !== false;
+  document.getElementById("liteStreamMode").checked = cfg.liteStreamMode !== false;
   document.getElementById("prefer160pFewest").checked = cfg.prefer160pFewestViewers !== false;
   document.getElementById("affiliatesOnlyLowest").checked = cfg.affiliatesOnlyLowestViewers !== false;
   document.getElementById("expirationAlerts").checked = cfg.expirationAlertsEnabled !== false;
@@ -5266,6 +5395,9 @@ document.getElementById("save-btn").addEventListener("click", async () => {
     notifyOnceForUnlinked: document.getElementById("notifyOnce").checked,
     skipPaidSubCampaigns: document.getElementById("skipPaidSub").checked,
     smartStallDetection: document.getElementById("smartStall").checked,
+    unloadParkedTabs: document.getElementById("unloadParkedTabs").checked,
+    unloadIdleInventoryTab: document.getElementById("unloadIdleInventoryTab").checked,
+    liteStreamMode: document.getElementById("liteStreamMode").checked,
     prefer160pFewestViewers: document.getElementById("prefer160pFewest").checked,
     affiliatesOnlyLowestViewers: document.getElementById("affiliatesOnlyLowest").checked,
     expirationAlertsEnabled: document.getElementById("expirationAlerts").checked,
@@ -5312,12 +5444,13 @@ document.getElementById("save-btn").addEventListener("click", async () => {
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.4.0 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.4.1 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
 ## Features
 - **Per-Tab Game Locking**: Run multiple Twitch tabs simultaneously, each locked to a different game.
+- **Low-Resource Optimizations**: Actively unloads background parked tabs and the idle Inventory tab between sweeps, runs Lite Stream Mode CSS on locked streams (collapses chat when Points & @mentions are off), and pauses dashboard polling while hidden.
 - **Watch-Time & Drops Summary**: Local stats inside the built-in dashboard tracking estimated hours saved, drops claimed, Channel Points bonus chests grabbed, and redirects recovered per game.
 - **Quiet Hours / Sleep Schedule**: Silence notifications overnight or park locked tabs to sleep during chosen local hours while respecting manual pauses.
 - **Persistent Settings Across Updates**: Manually changed settings are saved in \`dropguard_user_settings\` and backed up via \`chrome.storage.sync\` so they carry over across updates and reinstalls.
@@ -5442,7 +5575,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.4.0";
+      let version = "1.4.1";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -5517,7 +5650,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.4.0",
+    version: chrome.runtime.getManifest().version || "1.4.1",
   });
 })();
 `,
@@ -5539,7 +5672,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.4.0</span>
+          <span id="ext-version" class="brand-ver">v1.4.1</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -5818,6 +5951,9 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
                 <label class="check"><input id="cfg-notify-once" type="checkbox" /> <span>Notify only once per unlinked game reward</span></label>
                 <label class="check"><input id="cfg-skip-paid-sub" type="checkbox" /> <span>Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</span></label>
                 <label class="check"><input id="cfg-smart-stall" type="checkbox" /> <span>Smart stall detection (recover frozen video or error overlays)</span></label>
+                <label class="check"><input id="cfg-unload-parked" type="checkbox" /> <span>Unload (discard) parked background tabs to free RAM immediately</span></label>
+                <label class="check"><input id="cfg-unload-inventory" type="checkbox" /> <span>Unload idle Inventory tab between sweeps to save memory</span></label>
+                <label class="check"><input id="cfg-lite-mode" type="checkbox" /> <span>Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points &amp; @mentions are off)</span></label>
               </div>
             </form>
 
@@ -6349,6 +6485,9 @@ html, body {
     document.getElementById("cfg-notify-once").checked = Boolean(cfg.notifyOnceForUnlinked);
     document.getElementById("cfg-skip-paid-sub").checked = cfg.skipPaidSubCampaigns !== false;
     document.getElementById("cfg-smart-stall").checked = cfg.smartStallDetection !== false;
+    document.getElementById("cfg-unload-parked").checked = cfg.unloadParkedTabs !== false;
+    document.getElementById("cfg-unload-inventory").checked = cfg.unloadIdleInventoryTab !== false;
+    document.getElementById("cfg-lite-mode").checked = cfg.liteStreamMode !== false;
     document.getElementById("cfg-expiration-enabled").checked = cfg.expirationAlertsEnabled !== false;
     document.getElementById("cfg-prioritize-expiring").checked = cfg.prioritizeExpiringCampaigns !== false;
     document.getElementById("cfg-expiration-hours").value = String(cfg.expirationAlertHours || 12);
@@ -6796,7 +6935,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.4.0");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.4.1");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
@@ -6947,6 +7086,9 @@ html, body {
       notifyOnceForUnlinked: document.getElementById("cfg-notify-once").checked,
       skipPaidSubCampaigns: document.getElementById("cfg-skip-paid-sub").checked,
       smartStallDetection: document.getElementById("cfg-smart-stall").checked,
+      unloadParkedTabs: document.getElementById("cfg-unload-parked").checked,
+      unloadIdleInventoryTab: document.getElementById("cfg-unload-inventory").checked,
+      liteStreamMode: document.getElementById("cfg-lite-mode").checked,
       expirationAlertsEnabled: document.getElementById("cfg-expiration-enabled").checked,
       prioritizeExpiringCampaigns: document.getElementById("cfg-prioritize-expiring").checked,
       expirationAlertHours: Math.max(1, Math.min(72, Number(document.getElementById("cfg-expiration-hours").value) || 12)),
@@ -6982,7 +7124,12 @@ html, body {
   });
 
   refreshSnapshot();
-  setInterval(refreshSnapshot, 5000);
+  setInterval(() => {
+    if (!document.hidden) refreshSnapshot();
+  }, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshSnapshot();
+  });
 })();`,
     },
     {

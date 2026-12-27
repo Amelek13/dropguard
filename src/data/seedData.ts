@@ -40,6 +40,9 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   quietHoursStart: '23:00',
   quietHoursEnd: '07:00',
   quietHoursMode: 'silence_only',
+  unloadParkedTabs: true,
+  unloadIdleInventoryTab: true,
+  liteStreamMode: true,
 };
 
 export const MIN_REFRESH_INTERVAL_MIN = 20;

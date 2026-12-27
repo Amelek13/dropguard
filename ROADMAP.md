@@ -2,6 +2,10 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.4.1
+
+- **Low-Resource Tab Unloading & Lite Stream Mode**: Actively discard background parked tabs and idle inventory tabs with `chrome.tabs.discard()`, run Lite Stream Mode CSS on locked streams (collapsing chat when Points & `@mentions` are off), and pause dashboard polling while hidden.
+
 ## Completed in v1.4.0
 
 - **Watch-Time & Drops Summary**: Show simple local stats in the built-in dashboard, including drops claimed, Channel Points chests grabbed, redirects recovered, and estimated hours saved per game.

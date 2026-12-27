@@ -442,6 +442,33 @@ export function SettingsInstallView({
                 />
               </label>
             ))}
+            {[
+              {
+                key: 'unloadParkedTabs' as const,
+                label: 'Unload (discard) parked background tabs to free RAM immediately',
+              },
+              {
+                key: 'unloadIdleInventoryTab' as const,
+                label: 'Unload idle Inventory tab between sweeps to save memory',
+              },
+              {
+                key: 'liteStreamMode' as const,
+                label: 'Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points & @mentions are off)',
+              },
+            ].map((toggle) => (
+              <label
+                key={toggle.key}
+                className="flex items-center justify-between gap-4 text-sm text-[#cbd5e1] cursor-pointer"
+              >
+                <span>{toggle.label}</span>
+                <input
+                  type="checkbox"
+                  checked={config[toggle.key] !== false}
+                  onChange={(e) => onUpdateConfig({ [toggle.key]: e.target.checked })}
+                  className="h-4 w-4 accent-[#7c3aed] shrink-0 cursor-pointer"
+                />
+              </label>
+            ))}
           </div>
 
           {/* Campaign Expiration Alerts */}

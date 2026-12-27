@@ -2,8 +2,9 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.4.0)
+## Features (v1.4.1)
 
+- **Low-Resource Optimizations**: Actively unloads (discards) background parked tabs and the idle `/drops/inventory` tab between sweeps via `chrome.tabs.discard()`, runs **Lite Stream Mode** on locked active streams (disables CSS animations & hides heavy below-the-player panels; collapses chat when Channel Points and `@mentions` are both off), and pauses dashboard polling while hidden.
 - **Watch-Time & Drops Summary**: Tracks local farming totals inside the built-in dashboard and studio live view — estimated hours saved, drops claimed, Channel Points bonus chests grabbed, and redirects recovered — with a per-game breakdown (zero extra requests).
 - **Quiet Hours / Sleep Schedule**: Set local overnight hours to silence notifications automatically or park locked tabs to sleep until morning while respecting manual pauses.
 - **Multi-Tab Game Locking**: Keep separate Twitch tabs locked to different games with active Drops. Resists raids, streamer category switches, and offline channels by switching back to a live Drops stream for that game.
