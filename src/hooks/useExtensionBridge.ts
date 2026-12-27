@@ -181,6 +181,12 @@ export function useExtensionBridge() {
     [runAction]
   );
 
+  const skipStream = useCallback(
+    (tabId: number, channel?: string) =>
+      runAction(`skip-${tabId}`, 'SKIP_STREAM', { tabId, channel }),
+    [runAction]
+  );
+
   const refreshTab = useCallback(
     (tabId: number) => runAction(`refresh-${tabId}`, 'REFRESH_TAB', { tabId }),
     [runAction]
@@ -212,6 +218,11 @@ export function useExtensionBridge() {
     [runAction]
   );
 
+  const runRotation = useCallback(
+    () => runAction('rotation', 'RUN_ROTATION'),
+    [runAction]
+  );
+
   const isLiveActive = connected && useLiveMode;
 
   return {
@@ -232,11 +243,13 @@ export function useExtensionBridge() {
     closeTab,
     resumeTab,
     pauseTab,
+    skipStream,
     refreshTab,
     focusTab,
     checkupTab,
     scanInventory,
     updateConfig,
     clearHistory,
+    runRotation,
   };
 }

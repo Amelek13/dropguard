@@ -2,6 +2,50 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.4.0
+
+- **Watch-Time & Drops Summary**: Tracks local automation stats (`dropguard_stats`) with zero extra requests: drops claimed, Channel Points bonus chests grabbed, redirects recovered, and estimated watch-time hours saved overall and per game, displayed in both the built-in dashboard (`dashboard.html`) and the studio live view.
+- **Quiet Hours / Sleep Schedule**: Added configurable local Quiet Hours (start/end time with overnight wrap-around support) across the studio, Options page, and built-in dashboard. Choose between **Silence notifications only** (keep farming silently) or **Park locked tabs to sleep & silence notifications** (automatically parks active unlocked tabs and resumes them when Quiet Hours end while never overriding manual pauses).
+
+## v1.3.3
+
+- **Preserve manually changed settings across updates**: Saves user-modified settings into a dedicated `dropguard_user_settings` override store in `chrome.storage.local` plus a best-effort `chrome.storage.sync` backup (`dropguard_config_backup`). On extension updates (`onInstalled` reason `update`), existing saved settings are promoted and preserved without letting new defaults overwrite them (only brand-new keys get defaults). On fresh reinstalls, saved settings restore automatically from Chrome sync backup when available. Options page saves now route through the background service worker so overrides, sync backup, alarms, and open Twitch tabs all update together.
+
+## v1.3.2
+
+- **Affiliates & Partners only (lowest viewers)**: Added a new **Affiliates & Partners only with lowest viewers** option (on by default) across the studio, Options page, and built-in dashboard. Sorts Drops-filtered category directories from lowest to highest viewers (`sort=VIEWER_COUNT_ASC`) and checks opened channel pages directly from the DOM (Subscribe button, Channel Points, Bits, or Verified Partner badge — zero extra Twitch requests). Non-affiliated channels are skipped through the normal rate-limited cooldown (up to 8 attempts before falling back so tiny games never loop forever), while pinned Preferred streamers are never skipped.
+
+## v1.3.1
+
+- **Campaign Expiration Alerts**: Parses campaign end timestamps directly from your already-scanned `/drops/inventory` page (zero extra Twitch requests), displays an **Ends** column and **Ending soon** alert banner in the Drops views, sends one desktop notification per expiring campaign with open drops (configurable under **6, 12, 24, or 48 hours**), and optionally prioritizes expiring games ahead of other queued games in the Automatic Game Rotation Queue.
+
+## v1.3.0
+
+- **Automatic Game Rotation Queue**: Added an opt-in priority queue of games and max simultaneous active tabs (1–6, default 2) across the studio, Options page, and built-in dashboard. When an active game finishes and parks, DropGuard resumes or opens the next queued game automatically (respecting manual pauses and a 60-second launch cooldown).
+- **Preferred Streamers List (Per Game) & Blocklist**: Pin favorite Twitch channels per game to try first in your exact order when live with Drops, plus an optional per-game blocklist to skip unwanted channels automatically. Shows `· ★ Preferred` on the in-page banner when watching a pinned streamer.
+
+## v1.2.3
+
+- **Selectable Drop-tag language (default `DropsEnabled`)**: Added a **Preferred Drop-tag language** dropdown in the studio Settings, extension Options page, and built-in dashboard. Defaults to English **`DropsEnabled`** instead of `DropsAktiverat`; picking another language puts it first in `priorityDropsTags` while keeping `DropsEnabled` as fallback.
+- **Updated default extra Drop-tags**: Changed the default `customDropsTags` list from `DropsAktiverat, DropsAktiviert, DropsAktiveirt` to **`DropsEnabled, DropsAktiverat, DropsAktiviert`**, and automatically migrates existing saved profiles that still hold the old default. (The `DropsAktiveirt` typo still matches automatically via built-in fuzzy detection.)
+
+## v1.2.2
+
+- **Prioritize 160p with fewest viewers**: Sorts Drops-filtered category directories from lowest to highest viewer count (`sort=VIEWER_COUNT_ASC` plus client-side viewer count parsing) and verifies whether each opened stream actually offers **160p** in Twitch's quality menu. If a low-viewer stream only offers higher resolutions (e.g., 720p/1080p Source), DropGuard excludes it and searches for another low-viewer stream with 160p (up to 6 attempts per cycle, respecting redirect cooldowns before falling back). Toggleable in Settings (on by default).
+- **Locked timer minimums**: All intervals are now locked to their current safe values as hard minimums (**20m** active refresh, **60m** completed game checkup, **5m** inventory claim sweep) across the studio, Options page, built-in dashboard, and background service worker. You can raise them higher anytime, but they cannot be lowered.
+
+## v1.2.1
+
+- **Fixed manual pause auto-restarting**: Manually paused locked tabs now set `manualPaused` so inventory scans and hourly checkup alarms never auto-restart them—they stay parked until you click **Resume**.
+- **Skip to next stream**: Added a **Skip stream** button to the Twitch in-page banner, extension popup, built-in dashboard, and studio live view. Skipped channels are added to `excludedChannels` (up to 25) and switching bypasses the automatic redirect cooldown so you can jump past broken streams immediately.
+
+## v1.2.0
+
+- **Auto-Skip Subscription-Only / Gift-Sub Campaigns**: Detects paid "Support a Streamer" (sub / gift-sub) campaigns across multiple languages, skips claiming or counting them as open free watch-time drops, and reports skipped counts in a new **Sub-only skipped** column in the dashboard. Toggleable in Settings (on by default).
+- **Smart Stall Detection**: Monitors active locked streams for player error overlays and frozen `<video>` playback (`currentTime` stuck ≥ 45s). Attempts a gentle in-page retry/play nudge first, then switches channels through the rate-limited recovery cooldown only if playback stays stuck. Toggleable in Settings (on by default).
+- **Roadmap**: Added bulleted [ROADMAP.md](./ROADMAP.md) tracking completed and upcoming features.
+- **Settings floor alignment**: Matched minimum interval limits (`10m` refresh, `15m` checkup, `5m` inventory sweep) across the Options page and built-in dashboard.
+
 ## v1.1.1
 
 - **Rate-limit & anti-block protection**: Removed unused `https://gql.twitch.tv/*` host permission (zero direct API/GQL fetches), added a 60-second per-tab redirect cooldown with 5-minute backoff after 6 redirects in 10 minutes, enforced safe minimum alarm floors (10m refresh with random tab jitter, 15m checkup, 5m inventory sweep), stopped heartbeats from resetting active refresh alarms, and slowed DOM polling intervals (15s main check, 8s Channel Points cooldown, 6s directory launch cooldown).

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  clampConfigTimers,
   DEFAULT_CONFIG,
   INITIAL_GAMES,
   INITIAL_NOTIFICATIONS,
   INITIAL_STREAMERS,
   INITIAL_TABS,
+  migrateLegacyCustomTags,
 } from '../data/seedData';
 import type {
   ExtensionConfig,
@@ -37,7 +39,11 @@ function loadInitialState(): PersistedState {
     }
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
     return {
-      config: { ...DEFAULT_CONFIG, ...(parsed.config || {}) },
+      config: clampConfigTimers({
+        ...DEFAULT_CONFIG,
+        ...(parsed.config || {}),
+        customDropsTags: migrateLegacyCustomTags(parsed.config?.customDropsTags),
+      }),
       games: Array.isArray(parsed.games) && parsed.games.length ? parsed.games : INITIAL_GAMES,
       tabs: Array.isArray(parsed.tabs) ? parsed.tabs : INITIAL_TABS,
       notifications: Array.isArray(parsed.notifications)
@@ -66,7 +72,7 @@ function pickReplacementStreamer(
   gameId: string,
   excludeChannel: string,
   previouslyExcluded: string[],
-  priorityTags: string[] = ['DropsAktiverat', 'DropsEnabled']
+  priorityTags: string[] = ['DropsEnabled']
 ): StreamerCandidate | null {
   const blocked = new Set([excludeChannel, ...previouslyExcluded]);
   const sortFn = (a: StreamerCandidate, b: StreamerCandidate) => {
@@ -582,7 +588,7 @@ export function useDropGuardState() {
 
   const updateConfig = useCallback((patch: Partial<ExtensionConfig>) => {
     setConfig((prev) => {
-      const next = { ...prev, ...patch };
+      const next = clampConfigTimers({ ...prev, ...patch });
       setTabs((prevTabs) =>
         prevTabs.map((t) => ({
           ...t,

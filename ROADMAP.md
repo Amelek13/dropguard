@@ -1,0 +1,34 @@
+# Roadmap
+
+Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
+
+## Completed in v1.4.0
+
+- **Watch-Time & Drops Summary**: Show simple local stats in the built-in dashboard, including drops claimed, Channel Points chests grabbed, redirects recovered, and estimated hours saved per game.
+- **Quiet Hours / Sleep Schedule**: Automatically park locked tabs or silence notifications during chosen hours overnight.
+
+## Completed in v1.3.3
+
+- **Persistent Settings Across Updates**: Keep manually saved settings safe across reloads, updates, and reinstalls using dedicated local user overrides plus a best-effort `chrome.storage.sync` backup.
+
+## Completed in v1.3.2
+
+- **Affiliates & Partners Only (Lowest Viewers)**: Filter Drops searches to Twitch Affiliates and Partners sorted by lowest viewer count using on-page DOM signals (Subscribe, Channel Points, Bits, Verified badge) with rate-limited skips and safe fallback.
+
+## Completed in v1.3.1
+
+- **Campaign Expiration Alerts**: Flag drops ending soon (for example under 6, 12, 24, or 48 hours left) and optionally prioritize those tabs before limited-time rewards expire.
+
+## Completed in v1.3.0
+
+- **Automatic Game Rotation Queue**: Set a priority list of games and a max number of open tabs so when one game finishes and parks, DropGuard opens and starts the next game automatically.
+- **Preferred Streamers List (Per Game)**: Pin favorite streamers to try first when they are live with Drops, plus an optional channel blocklist to skip.
+
+## Completed in v1.2.0
+
+- **Auto-Skip Subscription-Only / Gift-Sub Campaigns**: Detects and filters out paid "Support a Streamer" (sub / gift-sub) campaigns on the Twitch inventory page so DropGuard never confuses them with free watch-time drops or keeps tabs open for them.
+- **Smart Stall Detection**: Watches locked active video playback (`currentTime`) and Twitch player error overlays, gently nudging frozen streams first and switching to another live channel through the rate-limited recovery cooldown only when playback stays stuck.
+
+## Planned
+
+- No upcoming items queued yet — **Export / Import Settings & Rules** was skipped since manually changed settings are already preserved automatically across updates and synced via `chrome.storage.sync`.

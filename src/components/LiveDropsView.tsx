@@ -22,6 +22,30 @@ function formatTime(ts?: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
+function formatWatchDuration(minutes?: number): string {
+  const m = Math.max(0, Number(minutes) || 0);
+  if (m < 1) return '0m';
+  if (m < 60) return `${Math.round(m)}m`;
+  const hours = m / 60;
+  return hours >= 10 ? `${Math.round(hours)}h` : `${hours.toFixed(1)}h`;
+}
+
+function formatTimeLeft(expiresAt?: number | null, fallback?: string): string {
+  if (!expiresAt || !Number.isFinite(expiresAt)) return fallback || '—';
+  const msLeft = expiresAt - Date.now();
+  if (msLeft <= 0) return 'Ended';
+  const minsLeft = Math.round(msLeft / 60000);
+  if (minsLeft < 60) return `${Math.max(1, minsLeft)}m left`;
+  const hoursLeft = Math.floor(minsLeft / 60);
+  if (hoursLeft < 48) {
+    const remMins = minsLeft % 60;
+    return remMins > 0 && hoursLeft < 12 ? `${hoursLeft}h ${remMins}m` : `${hoursLeft}h left`;
+  }
+  const daysLeft = Math.floor(hoursLeft / 24);
+  const remHours = hoursLeft % 24;
+  return remHours > 0 ? `${daysLeft}d ${remHours}h` : `${daysLeft}d left`;
+}
+
 function ledgerStatusMeta(entry: LiveClaimLedgerEntry): { label: string; colorClass: string } {
   switch (entry.status) {
     case 'claimed':
@@ -47,6 +71,46 @@ export function LiveDropsView({
 
   const games = snapshot.inventory?.byGame || [];
   const linkRequiredList = snapshot.inventory?.linkRequired || [];
+  const thresholdHours = Math.max(1, Math.min(72, Number(snapshot.config?.expirationAlertHours) || 12));
+  const thresholdMs = thresholdHours * 3600000;
+  const stats = snapshot.stats || {
+    dropsClaimed: 0,
+    channelPointsClaimed: 0,
+    redirectsRecovered: 0,
+    totalWatchMinutes: 0,
+    byGame: {},
+    updatedAt: 0,
+  };
+  const statsGameRows = useMemo(() => {
+    return Object.entries(stats.byGame || {})
+      .map(([gameName, entry]) => ({ gameName, ...entry }))
+      .sort(
+        (a, b) =>
+          (b.watchMinutes || 0) - (a.watchMinutes || 0) ||
+          (b.dropsClaimed || 0) - (a.dropsClaimed || 0)
+      );
+  }, [stats.byGame]);
+
+  const expiringSoonList = useMemo(() => {
+    const fromReport = snapshot.inventory?.expiringSoon;
+    if (Array.isArray(fromReport) && fromReport.length > 0) {
+      return [...fromReport].sort((a, b) => a.expiresAt - b.expiresAt);
+    }
+    const now = Date.now();
+    return games
+      .filter((g) => {
+        const hasOpen = (g.inProgressCount || 0) > 0 || (g.readyToClaimCount || 0) > 0;
+        return hasOpen && g.expiresAt && g.expiresAt > now && g.expiresAt - now <= thresholdMs;
+      })
+      .sort((a, b) => (a.expiresAt || 0) - (b.expiresAt || 0))
+      .map((g) => ({
+        gameName: g.gameName,
+        categorySlug: g.categorySlug,
+        expiresAt: g.expiresAt as number,
+        hoursLeft: Math.max(0.1, Math.round(((g.expiresAt as number) - now) / 360000) / 10),
+        label: formatTimeLeft(g.expiresAt, g.expiresLabel),
+      }));
+  }, [snapshot.inventory?.expiringSoon, games, thresholdMs]);
 
   const ledgerRows = useMemo(() => {
     const entries = Object.entries(snapshot.claimLedger || {}).map(([key, entry]) => ({
@@ -84,6 +148,78 @@ export function LiveDropsView({
         </button>
       </div>
 
+      {/* Watch-Time & Drops Summary */}
+      <section className="space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-[#f1f5f9]">Watch-Time &amp; Drops Summary</h3>
+          <p className="text-xs text-[#94a3b8] mt-0.5">
+            Local totals tracked automatically inside Chrome with zero extra requests.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#232b3a] rounded-xl bg-[#131822] divide-x divide-y lg:divide-y-0 divide-[#232b3a] overflow-hidden">
+          <div className="p-4">
+            <div className="text-xs text-[#94a3b8]">Est. hours saved</div>
+            <div className="text-2xl font-semibold text-[#f1f5f9] font-mono tabular-nums mt-1">
+              {formatWatchDuration(stats.totalWatchMinutes)}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-xs text-[#94a3b8]">Drops claimed</div>
+            <div className="text-2xl font-semibold text-[#16a34a] font-mono tabular-nums mt-1">
+              {stats.dropsClaimed}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-xs text-[#94a3b8]">Channel Points</div>
+            <div className="text-2xl font-semibold text-[#8b5cf6] font-mono tabular-nums mt-1">
+              {stats.channelPointsClaimed}
+            </div>
+          </div>
+          <div className="p-4">
+            <div className="text-xs text-[#94a3b8]">Redirects recovered</div>
+            <div className="text-2xl font-semibold text-[#fbbf24] font-mono tabular-nums mt-1">
+              {stats.redirectsRecovered}
+            </div>
+          </div>
+        </div>
+
+        {statsGameRows.length > 0 && (
+          <div className="border border-[#232b3a] rounded-xl bg-[#131822] overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[#232b3a] text-xs text-[#94a3b8]">
+                  <th className="px-5 py-2.5 font-medium">Game</th>
+                  <th className="px-5 py-2.5 font-medium text-right">Watch time</th>
+                  <th className="px-5 py-2.5 font-medium text-right">Drops</th>
+                  <th className="px-5 py-2.5 font-medium text-right">Points</th>
+                  <th className="px-5 py-2.5 font-medium text-right">Redirects</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#232b3a] text-sm">
+                {statsGameRows.map((row) => (
+                  <tr key={row.gameName} className="hover:bg-[#1a2130]/50">
+                    <td className="px-5 py-2.5 font-medium text-[#f1f5f9]">{row.gameName}</td>
+                    <td className="px-5 py-2.5 text-right font-mono tabular-nums text-[#cbd5e1]">
+                      {formatWatchDuration(row.watchMinutes)}
+                    </td>
+                    <td className="px-5 py-2.5 text-right font-mono tabular-nums text-[#16a34a]">
+                      {row.dropsClaimed || 0}
+                    </td>
+                    <td className="px-5 py-2.5 text-right font-mono tabular-nums text-[#8b5cf6]">
+                      {row.channelPointsClaimed || 0}
+                    </td>
+                    <td className="px-5 py-2.5 text-right font-mono tabular-nums text-[#fbbf24]">
+                      {row.redirectsRecovered || 0}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Campaigns parsed from /drops/inventory */}
       <section className="space-y-4">
         <h3 className="text-sm font-semibold text-[#f1f5f9]">Detected game campaigns</h3>
@@ -105,13 +241,28 @@ export function LiveDropsView({
                   <th className="px-5 py-3 font-medium text-right">Ready</th>
                   <th className="px-5 py-3 font-medium text-right">Link required</th>
                   <th className="px-5 py-3 font-medium text-right">Claimed</th>
+                  <th className="px-5 py-3 font-medium text-right">Sub-only skipped</th>
+                  <th className="px-5 py-3 font-medium text-right">Ends</th>
                   <th className="px-5 py-3 font-medium text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#232b3a] text-sm">
-                {games.map((g) => (
+                {games.map((g) => {
+                  const hasOpen = (g.inProgressCount || 0) > 0 || (g.readyToClaimCount || 0) > 0;
+                  const msLeft = g.expiresAt ? g.expiresAt - Date.now() : Infinity;
+                  const isExpiring = hasOpen && g.expiresAt && msLeft > 0 && msLeft <= thresholdMs;
+                  return (
                   <tr key={g.categorySlug || g.gameName} className="hover:bg-[#1a2130]/50">
-                    <td className="px-5 py-3.5 font-medium text-[#f1f5f9]">{g.gameName}</td>
+                    <td className="px-5 py-3.5 font-medium text-[#f1f5f9]">
+                      <div className="flex items-center gap-2">
+                        <span>{g.gameName}</span>
+                        {isExpiring && (
+                          <span className="text-[11px] font-medium text-[#fbbf24]">
+                            Ending soon
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className="px-5 py-3.5 text-right font-mono tabular-nums text-[#cbd5e1]">
                       {g.inProgressCount}
                     </td>
@@ -124,6 +275,16 @@ export function LiveDropsView({
                     <td className="px-5 py-3.5 text-right font-mono tabular-nums text-[#16a34a]">
                       {g.claimedCount}
                     </td>
+                    <td className="px-5 py-3.5 text-right font-mono tabular-nums text-[#64748b]">
+                      {g.paidSubOnlyCount || 0}
+                    </td>
+                    <td
+                      className={`px-5 py-3.5 text-right font-mono tabular-nums text-xs whitespace-nowrap ${
+                        isExpiring ? 'text-[#fbbf24] font-medium' : 'text-[#94a3b8]'
+                      }`}
+                    >
+                      {formatTimeLeft(g.expiresAt, g.expiresLabel)}
+                    </td>
                     <td className="px-5 py-3.5 text-right">
                       <button
                         type="button"
@@ -135,12 +296,47 @@ export function LiveDropsView({
                       </button>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </section>
+
+      {/* Campaign expiration warnings */}
+      {expiringSoonList.length > 0 && (
+        <section className="space-y-3">
+          <h3 className="text-sm font-semibold text-[#f1f5f9]">
+            Ending soon (under {thresholdHours}h)
+          </h3>
+          <div className="border border-[#d97706]/30 rounded-xl bg-[#d97706]/5 divide-y divide-[#232b3a]">
+            {expiringSoonList.map((item) => (
+              <div
+                key={item.categorySlug || item.gameName}
+                className="px-5 py-3.5 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <Clock className="h-4 w-4 text-[#fbbf24] shrink-0" />
+                  <div className="text-sm text-[#e2e8f0] truncate">
+                    <span className="font-medium">{item.gameName}</span>
+                    <span className="text-[#94a3b8]">
+                      {' '}— {formatTimeLeft(item.expiresAt, item.label)} before campaign ends.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onOpenLockedTab(item.gameName, false)}
+                  className="text-xs font-medium text-[#fbbf24] hover:text-[#fde68a] whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Lock tab
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Account link required warnings */}
       {linkRequiredList.length > 0 && (

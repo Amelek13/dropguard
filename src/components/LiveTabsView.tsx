@@ -11,6 +11,7 @@ import {
   Plus,
   RefreshCw,
   ShieldAlert,
+  SkipForward,
   Sparkles,
   Trash2,
   Unlock,
@@ -27,6 +28,7 @@ interface LiveTabsViewProps {
   onCloseTab: (tabId: number) => void;
   onResumeTab: (tabId: number) => void;
   onPauseTab: (tabId: number) => void;
+  onSkipStream: (tabId: number, channel?: string) => void;
   onRefreshTab: (tabId: number) => void;
   onFocusTab: (tabId: number) => void;
   onCheckupTab: (tabId: number) => void;
@@ -76,6 +78,7 @@ export function LiveTabsView({
   onCloseTab,
   onResumeTab,
   onPauseTab,
+  onSkipStream,
   onRefreshTab,
   onFocusTab,
   onCheckupTab,
@@ -195,6 +198,7 @@ export function LiveTabsView({
             ) : (
               lockedList.map((tab) => {
                 const isPaused = tab.status === 'paused_complete';
+                const isManualPaused = isPaused && Boolean(tab.manualPaused);
                 const openInfo = snapshot.openTwitchTabs.find((o) => o.tabId === tab.tabId);
                 return (
                   <article
@@ -205,7 +209,7 @@ export function LiveTabsView({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
                           <span className={isPaused ? 'text-[#d97706] font-medium' : 'text-[#16a34a] font-medium'}>
-                            {isPaused ? 'Paused' : tab.manualUnpaused ? 'Manual play' : 'Watching'}
+                            {isManualPaused ? 'Paused (manual)' : isPaused ? 'Paused' : tab.manualUnpaused ? 'Manual play' : 'Watching'}
                           </span>
                           <span className="text-[#323d52]">·</span>
                           <span className="text-[#64748b] font-mono tabular-nums">Tab {tab.tabId}</span>
@@ -232,6 +236,14 @@ export function LiveTabsView({
                       </div>
 
                       <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSkipStream(tab.tabId, tab.channel)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#232b3a] hover:bg-[#1a2130] text-[#f1f5f9] text-xs font-medium transition-colors cursor-pointer"
+                        >
+                          <SkipForward className="h-3.5 w-3.5 text-[#94a3b8]" />
+                          Skip
+                        </button>
                         {isPaused ? (
                           <button
                             type="button"

@@ -1,7 +1,17 @@
 import type { ExtensionConfig, ExtensionFileSpec } from '../types';
-import { BUILT_IN_DROPS_LABELS, CANONICAL_DROPS_TAG_ID } from './dropsMatcherLogic';
+import {
+  BUILT_IN_DROPS_LABELS,
+  CANONICAL_DROPS_TAG_ID,
+  DEFAULT_DROPS_TAG,
+  DROPS_TAG_LANGUAGES,
+} from './dropsMatcherLogic';
 
 export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSpec[] {
+  const dropTagOptionsHtml = DROPS_TAG_LANGUAGES.map(
+    (opt) => `<option value="${opt.tag}">${opt.label}</option>`
+  ).join('\n      ');
+  const dropTagPresetListJson = JSON.stringify(DROPS_TAG_LANGUAGES.map((o) => o.tag));
+
   const defaultConfigJson = JSON.stringify(
     {
       volumePercent: config.volumePercent,
@@ -22,6 +32,21 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
       autoOpenInventoryTab: config.autoOpenInventoryTab,
       chatMentionAlertsEnabled: config.chatMentionAlertsEnabled,
       twitchUsernameOverride: config.twitchUsernameOverride,
+      skipPaidSubCampaigns: config.skipPaidSubCampaigns,
+      smartStallDetection: config.smartStallDetection,
+      prefer160pFewestViewers: config.prefer160pFewestViewers,
+      affiliatesOnlyLowestViewers: config.affiliatesOnlyLowestViewers,
+      rotationQueueEnabled: config.rotationQueueEnabled,
+      rotationMaxOpenTabs: config.rotationMaxOpenTabs,
+      gameRotationQueue: config.gameRotationQueue,
+      gameStreamerRules: config.gameStreamerRules,
+      expirationAlertsEnabled: config.expirationAlertsEnabled,
+      expirationAlertHours: config.expirationAlertHours,
+      prioritizeExpiringCampaigns: config.prioritizeExpiringCampaigns,
+      quietHoursEnabled: Boolean(config.quietHoursEnabled),
+      quietHoursStart: config.quietHoursStart || '23:00',
+      quietHoursEnd: config.quietHoursEnd || '07:00',
+      quietHoursMode: config.quietHoursMode === 'park_tabs' ? 'park_tabs' : 'silence_only',
     },
     null,
     2
@@ -30,8 +55,8 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.1.1",
-  "description": "Locks Twitch tabs to chosen games with active Drops (DropsAktiverat then DropsEnabled), includes a built-in live Dashboard page, auto-claims Drops with Claim Lock/30s cooldown/confirmation, reuses one Inventory tab (no tab spam), auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
+  "version": "1.4.0",
+  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
     "storage",
@@ -183,7 +208,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
     return a === b || b.includes(a) || a.includes(b);
   }
 
-  function getTagPriority(label, priorityTags = ["DropsAktiverat", "DropsEnabled"]) {
+  function getTagPriority(label, priorityTags = ["${DEFAULT_DROPS_TAG}"]) {
     const normalized = normalizeText(label);
     if (!normalized) return priorityTags.length + 2;
 
@@ -216,13 +241,17 @@ const DEFAULT_CONFIG = ${defaultConfigJson};
 
 const STORAGE_KEYS = {
   CONFIG: "dropguard_config",
+  USER_SETTINGS: "dropguard_user_settings",
+  CONFIG_SYNC_BACKUP: "dropguard_config_backup",
   TABS: "dropguard_locked_tabs",
   INVENTORY: "dropguard_inventory_state",
   NOTIFIED_UNLINKED: "dropguard_notified_unlinked",
+  NOTIFIED_EXPIRING: "dropguard_notified_expiring",
   HISTORY: "dropguard_history",
   CLAIM_LEDGER: "dropguard_claim_ledger",
   INVENTORY_TAB_ID: "dropguard_inventory_tab_id",
   DETECTED_USERNAME: "dropguard_detected_username",
+  STATS: "dropguard_stats",
 };
 
 const CLAIM_LOCK_TTL_MS = 45000;
@@ -236,9 +265,13 @@ const REDIRECT_COOLDOWN_MS = 60 * 1000;
 const REDIRECT_BURST_LIMIT = 6;
 const REDIRECT_BURST_WINDOW_MS = 10 * 60 * 1000;
 const REDIRECT_BACKOFF_MS = 5 * 60 * 1000;
-const MIN_REFRESH_INTERVAL_MIN = 10;
-const MIN_CHECKUP_INTERVAL_MIN = 15;
+const MIN_REFRESH_INTERVAL_MIN = 20;
+const MIN_CHECKUP_INTERVAL_MIN = 60;
 const MIN_INVENTORY_SWEEP_MIN = 5;
+const MAX_NO_160P_ATTEMPTS = 6;
+const MAX_NON_AFFILIATE_ATTEMPTS = 8;
+const ROTATION_LAUNCH_COOLDOWN_MS = 60 * 1000;
+const MAX_STATS_GAMES = 60;
 
 // In-memory guards prevent duplicate claim attempts, duplicate inventory tabs, and rapid Twitch reloads
 const inFlightClaimLocks = new Map();
@@ -247,14 +280,105 @@ const tabRedirectHistory = new Map();
 let isOpeningInventoryTab = false;
 let lastInventoryAutoOpenAt = 0;
 let lastInventorySweepAt = 0;
+let lastRotationLaunchAt = 0;
 
 const REFRESH_ALARM_PREFIX = "dg-refresh-";
 const CHECKUP_ALARM_PREFIX = "dg-checkup-";
 const INVENTORY_SWEEP_ALARM = "dg-inventory-sweep";
 
+function clampConfigTimers(cfg) {
+  return {
+    ...cfg,
+    refreshIntervalMin: Math.max(MIN_REFRESH_INTERVAL_MIN, Number(cfg.refreshIntervalMin) || MIN_REFRESH_INTERVAL_MIN),
+    checkupIntervalMin: Math.max(MIN_CHECKUP_INTERVAL_MIN, Number(cfg.checkupIntervalMin) || MIN_CHECKUP_INTERVAL_MIN),
+    claimSweepIntervalMin: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(cfg.claimSweepIntervalMin) || MIN_INVENTORY_SWEEP_MIN),
+  };
+}
+
+function migrateLegacyCustomTags(tags) {
+  if (!Array.isArray(tags) || tags.length === 0) {
+    return [...DEFAULT_CONFIG.customDropsTags];
+  }
+  const sig = tags.map((t) => String(t).trim().toLowerCase()).join("|");
+  if (sig === "dropsaktiverat|dropsaktiviert|dropsaktiveirt") {
+    return [...DEFAULT_CONFIG.customDropsTags];
+  }
+  return tags;
+}
+
+async function readConfigBackupFromSync() {
+  try {
+    if (!chrome.storage?.sync) return null;
+    const res = await chrome.storage.sync.get(STORAGE_KEYS.CONFIG_SYNC_BACKUP);
+    const payload = res[STORAGE_KEYS.CONFIG_SYNC_BACKUP];
+    if (payload && typeof payload === "object" && payload.config && typeof payload.config === "object") {
+      return payload;
+    }
+  } catch {
+    // Sync storage may be disabled by browser policy
+  }
+  return null;
+}
+
+async function saveConfigBackupToSync(configObj) {
+  try {
+    if (!chrome.storage?.sync || !configObj || typeof configObj !== "object") return;
+    const payload = { config: configObj, updatedAt: Date.now() };
+    if (JSON.stringify(payload).length <= 7500) {
+      await chrome.storage.sync.set({ [STORAGE_KEYS.CONFIG_SYNC_BACKUP]: payload });
+    }
+  } catch {
+    // Ignore sync quota or policy errors
+  }
+}
+
+async function persistUserConfig(fullConfig, userPatch = {}) {
+  const existingRes = await chrome.storage.local.get(STORAGE_KEYS.USER_SETTINGS);
+  const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
+  const nextOverrides = { ...existingOverrides, ...userPatch };
+  const clamped = clampConfigTimers({ ...DEFAULT_CONFIG, ...fullConfig, ...nextOverrides });
+  await chrome.storage.local.set({
+    [STORAGE_KEYS.CONFIG]: clamped,
+    [STORAGE_KEYS.USER_SETTINGS]: nextOverrides,
+  });
+  await saveConfigBackupToSync(nextOverrides);
+  return clamped;
+}
+
 async function getConfig() {
-  const res = await chrome.storage.local.get(STORAGE_KEYS.CONFIG);
-  return { ...DEFAULT_CONFIG, ...(res[STORAGE_KEYS.CONFIG] || {}) };
+  const res = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
+  let stored = res[STORAGE_KEYS.CONFIG];
+  let userOverrides = res[STORAGE_KEYS.USER_SETTINGS];
+
+  // If local storage was wiped (e.g. fresh reinstall), restore manually saved settings from Chrome sync backup
+  if ((!stored || Object.keys(stored).length === 0) && (!userOverrides || Object.keys(userOverrides).length === 0)) {
+    const backup = await readConfigBackupFromSync();
+    if (backup?.config) {
+      stored = { ...backup.config };
+      userOverrides = { ...backup.config };
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.CONFIG]: clampConfigTimers({ ...DEFAULT_CONFIG, ...stored }),
+        [STORAGE_KEYS.USER_SETTINGS]: userOverrides,
+      });
+    }
+  }
+
+  stored = stored && typeof stored === "object" ? stored : {};
+  userOverrides = userOverrides && typeof userOverrides === "object" ? userOverrides : {};
+
+  const hasExplicitCustomTags = Object.prototype.hasOwnProperty.call(userOverrides, "customDropsTags");
+  const merged = { ...DEFAULT_CONFIG, ...stored, ...userOverrides };
+  const nextCustom = hasExplicitCustomTags ? merged.customDropsTags : migrateLegacyCustomTags(merged.customDropsTags);
+  const migrated =
+    !hasExplicitCustomTags &&
+    Array.isArray(stored.customDropsTags) &&
+    stored.customDropsTags.map((t) => String(t).trim().toLowerCase()).join("|") ===
+      "dropsaktiverat|dropsaktiviert|dropsaktiveirt";
+  const cfg = clampConfigTimers({ ...merged, customDropsTags: nextCustom });
+  if (migrated) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: cfg });
+  }
+  return cfg;
 }
 
 async function getLockedTabs() {
@@ -269,6 +393,11 @@ async function saveLockedTabs(tabs) {
 async function getNotifiedUnlinked() {
   const res = await chrome.storage.local.get(STORAGE_KEYS.NOTIFIED_UNLINKED);
   return res[STORAGE_KEYS.NOTIFIED_UNLINKED] || {};
+}
+
+async function getNotifiedExpiring() {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.NOTIFIED_EXPIRING);
+  return res[STORAGE_KEYS.NOTIFIED_EXPIRING] || {};
 }
 
 async function getClaimLedger() {
@@ -310,9 +439,103 @@ async function pushHistory(entry) {
   await chrome.storage.local.set({ [STORAGE_KEYS.HISTORY]: current.slice(0, 60) });
 }
 
+function createEmptyStats() {
+  return {
+    dropsClaimed: 0,
+    channelPointsClaimed: 0,
+    redirectsRecovered: 0,
+    totalWatchMinutes: 0,
+    byGame: {},
+    updatedAt: 0,
+  };
+}
+
+async function getStats() {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.STATS);
+  const raw = res[STORAGE_KEYS.STATS];
+  if (!raw || typeof raw !== "object") return createEmptyStats();
+  return {
+    dropsClaimed: Math.max(0, Number(raw.dropsClaimed) || 0),
+    channelPointsClaimed: Math.max(0, Number(raw.channelPointsClaimed) || 0),
+    redirectsRecovered: Math.max(0, Number(raw.redirectsRecovered) || 0),
+    totalWatchMinutes: Math.max(0, Number(raw.totalWatchMinutes) || 0),
+    byGame: raw.byGame && typeof raw.byGame === "object" ? raw.byGame : {},
+    updatedAt: Number(raw.updatedAt) || 0,
+  };
+}
+
+async function recordStatsEvent(gameName, delta = {}) {
+  const key = String(gameName || "Unknown").trim().slice(0, 64) || "Unknown";
+  const stats = await getStats();
+  const dDrops = Math.max(0, Number(delta.dropsClaimed) || 0);
+  const dPoints = Math.max(0, Number(delta.channelPointsClaimed) || 0);
+  const dRedirects = Math.max(0, Number(delta.redirectsRecovered) || 0);
+  const dWatch = Math.max(0, Number(delta.watchMinutes) || 0);
+  if (!dDrops && !dPoints && !dRedirects && !dWatch) return stats;
+
+  stats.dropsClaimed += dDrops;
+  stats.channelPointsClaimed += dPoints;
+  stats.redirectsRecovered += dRedirects;
+  stats.totalWatchMinutes += dWatch;
+  stats.updatedAt = Date.now();
+
+  const prev = stats.byGame[key] || {
+    dropsClaimed: 0,
+    channelPointsClaimed: 0,
+    redirectsRecovered: 0,
+    watchMinutes: 0,
+  };
+  stats.byGame[key] = {
+    dropsClaimed: (Number(prev.dropsClaimed) || 0) + dDrops,
+    channelPointsClaimed: (Number(prev.channelPointsClaimed) || 0) + dPoints,
+    redirectsRecovered: (Number(prev.redirectsRecovered) || 0) + dRedirects,
+    watchMinutes: (Number(prev.watchMinutes) || 0) + dWatch,
+  };
+
+  const keys = Object.keys(stats.byGame);
+  if (keys.length > MAX_STATS_GAMES) {
+    const sorted = keys.sort((a, b) => {
+      const sa = stats.byGame[a];
+      const sb = stats.byGame[b];
+      const scoreA = (sa.watchMinutes || 0) + (sa.dropsClaimed || 0) * 60 + (sa.channelPointsClaimed || 0);
+      const scoreB = (sb.watchMinutes || 0) + (sb.dropsClaimed || 0) * 60 + (sb.channelPointsClaimed || 0);
+      return scoreB - scoreA;
+    });
+    stats.byGame = Object.fromEntries(sorted.slice(0, MAX_STATS_GAMES).map((k) => [k, stats.byGame[k]]));
+  }
+
+  await chrome.storage.local.set({ [STORAGE_KEYS.STATS]: stats });
+  return stats;
+}
+
+function parseTimeToMinutes(raw) {
+  const m = /^(\\d{1,2}):(\\d{2})$/.exec(String(raw || "").trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return h * 60 + min;
+}
+
+function isWithinQuietHours(config, nowDate = new Date()) {
+  if (!config || !config.quietHoursEnabled) return false;
+  const startMin = parseTimeToMinutes(config.quietHoursStart);
+  const endMin = parseTimeToMinutes(config.quietHoursEnd);
+  if (startMin === null || endMin === null || startMin === endMin) return false;
+  const curMin = nowDate.getHours() * 60 + nowDate.getMinutes();
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin < endMin;
+  }
+  // Overnight window, e.g. 23:00 -> 07:00
+  return curMin >= startMin || curMin < endMin;
+}
+
 async function notifyUser(title, message) {
   const config = await getConfig();
   if (!config.notificationsEnabled) return;
+  if (isWithinQuietHours(config)) return;
   chrome.notifications.create({
     type: "basic",
     iconUrl: "icons/icon128.png",
@@ -331,9 +554,10 @@ function slugifyGame(gameName) {
     .replace(/\\s+/g, "-");
 }
 
-function directoryUrlForGame(gameName, explicitSlug) {
+function directoryUrlForGame(gameName, explicitSlug, preferFewestViewers = false) {
   const slug = encodeURIComponent((explicitSlug || slugifyGame(gameName)).toLowerCase());
-  return \`https://www.twitch.tv/directory/category/\${slug}?filter=drops\`;
+  const sortParam = preferFewestViewers ? "&sort=VIEWER_COUNT_ASC" : "";
+  return \`https://www.twitch.tv/directory/category/\${slug}?filter=drops\${sortParam}\`;
 }
 
 async function scheduleAlarmsForTab(tabId, lock, options = {}) {
@@ -346,7 +570,7 @@ async function scheduleAlarmsForTab(tabId, lock, options = {}) {
     const targetAlarmName =
       lock.status === "watching"
         ? refreshName
-        : lock.status === "paused_complete"
+        : lock.status === "paused_complete" && !lock.manualPaused
           ? checkupName
           : "";
     if (targetAlarmName) {
@@ -367,7 +591,7 @@ async function scheduleAlarmsForTab(tabId, lock, options = {}) {
       delayInMinutes: refreshMin + jitterMin,
       periodInMinutes: refreshMin,
     });
-  } else if (lock.status === "paused_complete") {
+  } else if (lock.status === "paused_complete" && !lock.manualPaused) {
     const checkupMin = Math.max(MIN_CHECKUP_INTERVAL_MIN, Number(config.checkupIntervalMin) || 60);
     chrome.alarms.create(checkupName, {
       delayInMinutes: checkupMin + jitterMin,
@@ -419,9 +643,9 @@ async function enforceGuardsOnAllLockedTabs() {
   }
 }
 
-async function redirectTabToGameDirectory(tabId, lock, reason) {
+async function redirectTabToGameDirectory(tabId, lock, reason, kind = "redirect") {
   const tabs = await getLockedTabs();
-  if (!tabs[tabId]) return;
+  if (!tabs[tabId]) return false;
 
   const now = Date.now();
   const current = tabs[tabId];
@@ -433,9 +657,10 @@ async function redirectTabToGameDirectory(tabId, lock, reason) {
   const lastRedirectAt = Math.max(current.lastRedirectAt || 0, recentRedirects[recentRedirects.length - 1] || 0);
 
   if (lastRedirectAt && now - lastRedirectAt < minCooldown) {
-    return;
+    return false;
   }
 
+  const config = await getConfig();
   recentRedirects.push(now);
   tabRedirectHistory.set(tabId, recentRedirects);
 
@@ -444,13 +669,15 @@ async function redirectTabToGameDirectory(tabId, lock, reason) {
     status: "recovering",
     lastReason: reason,
     lastRedirectAt: now,
+    lastWatchTickAt: null,
     redirectCount: (current.redirectCount || 0) + 1,
   };
   tabs[tabId] = updated;
   await saveLockedTabs(tabs);
+  await recordStatsEvent(lock.gameName, { redirectsRecovered: 1 });
 
   await pushHistory({
-    kind: "redirect",
+    kind,
     gameName: lock.gameName,
     message: reason,
   });
@@ -463,8 +690,107 @@ async function redirectTabToGameDirectory(tabId, lock, reason) {
   // Navigate directly to the category directory filtered by Drops.
   // content.js picks the top matching live stream and starts playback.
   await chrome.tabs.update(tabId, {
-    url: directoryUrlForGame(lock.gameName, lock.categorySlug),
+    url: directoryUrlForGame(
+      lock.gameName,
+      lock.categorySlug,
+      config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+    ),
   });
+  return true;
+}
+
+async function parkTabOnCategoryPage(targetTabId, lock) {
+  const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
+  try {
+    const tab = await chrome.tabs.get(targetTabId);
+    const currentUrl = String(tab?.url || "").split("#")[0];
+    const targetClean = targetUrl.split("#")[0];
+    if (!tab?.discarded && currentUrl !== targetClean) {
+      // Navigating off the heavy live channel page releases HLS buffers, chat WebSockets, and React memory
+      await chrome.tabs.update(targetTabId, { url: targetUrl });
+    } else if (!tab?.discarded) {
+      chrome.tabs
+        .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: true, lock })
+        .catch(() => {});
+    }
+  } catch {
+    // Tab may have been closed
+  }
+}
+
+async function resumeTabOnCategoryPage(targetTabId, lock) {
+  const config = await getConfig();
+  const targetUrl = directoryUrlForGame(
+    lock.gameName,
+    lock.categorySlug,
+    config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+  );
+  try {
+    const tab = await chrome.tabs.get(targetTabId);
+    const currentUrl = String(tab?.url || "").split("#")[0];
+    const isCategoryUrl = currentUrl.toLowerCase().includes("/directory/category/") || currentUrl.toLowerCase().includes("/directory/game/");
+    if (tab?.discarded || !isCategoryUrl) {
+      await chrome.tabs.update(targetTabId, { url: targetUrl });
+    } else {
+      chrome.tabs
+        .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: false, lock })
+        .catch(() => {});
+    }
+  } catch {
+    // Tab may have been closed
+  }
+}
+
+async function applyQuietHoursSchedule(config) {
+  const quietNow = isWithinQuietHours(config);
+  const shouldPark = quietNow && config.quietHoursMode === "park_tabs";
+  const tabs = await getLockedTabs();
+  let changed = false;
+
+  if (shouldPark) {
+    for (const [idStr, lock] of Object.entries(tabs)) {
+      if (!lock || lock.status !== "watching" || lock.manualPaused) continue;
+      const id = Number(idStr);
+      lock.status = "paused_complete";
+      lock.quietHoursPaused = true;
+      lock.channel = "";
+      lock.lastWatchTickAt = null;
+      lock.lastReason = "Quiet Hours active — parked to sleep";
+      tabs[id] = lock;
+      changed = true;
+      await scheduleAlarmsForTab(id, lock);
+      await applyTabGuardFlags(id, lock);
+      await parkTabOnCategoryPage(id, lock);
+      await pushHistory({
+        kind: "paused",
+        gameName: lock.gameName,
+        message: \`Quiet Hours active — parked \${lock.gameName} to sleep.\`,
+      });
+    }
+  } else {
+    for (const [idStr, lock] of Object.entries(tabs)) {
+      if (!lock || !lock.quietHoursPaused || lock.manualPaused) continue;
+      const id = Number(idStr);
+      lock.quietHoursPaused = false;
+      lock.status = "watching";
+      lock.lastWatchTickAt = null;
+      lock.lastReason = "Quiet Hours ended — resumed automatically";
+      tabs[id] = lock;
+      changed = true;
+      await scheduleAlarmsForTab(id, lock);
+      await applyTabGuardFlags(id, lock);
+      await resumeTabOnCategoryPage(id, lock);
+      await pushHistory({
+        kind: "resumed",
+        gameName: lock.gameName,
+        message: \`Quiet Hours ended — resumed \${lock.gameName} automatically.\`,
+      });
+    }
+  }
+
+  if (changed) {
+    await saveLockedTabs(tabs);
+  }
 }
 
 function isInventoryTabUrl(rawUrl) {
@@ -595,13 +921,14 @@ async function injectIntoExistingDashboardTabs() {
 }
 
 async function buildDashboardSnapshot() {
-  const [config, lockedTabs, invRes, histRes, ledger, userRes, twitchTabs] = await Promise.all([
+  const [config, lockedTabs, invRes, histRes, ledger, userRes, stats, twitchTabs] = await Promise.all([
     getConfig(),
     getLockedTabs(),
     chrome.storage.local.get(STORAGE_KEYS.INVENTORY),
     chrome.storage.local.get(STORAGE_KEYS.HISTORY),
     getClaimLedger(),
     chrome.storage.local.get(STORAGE_KEYS.DETECTED_USERNAME),
+    getStats(),
     chrome.tabs.query({ url: "https://www.twitch.tv/*" }).catch(() => []),
   ]);
 
@@ -619,7 +946,7 @@ async function buildDashboardSnapshot() {
     }));
 
   return {
-    version: chrome.runtime.getManifest().version || "1.1.1",
+    version: chrome.runtime.getManifest().version || "1.4.0",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -629,9 +956,11 @@ async function buildDashboardSnapshot() {
       scannedAt: 0,
       linkRequired: [],
       byGame: [],
+      expiringSoon: [],
     },
     claimLedger: ledger || {},
     history: Array.isArray(histRes[STORAGE_KEYS.HISTORY]) ? histRes[STORAGE_KEYS.HISTORY] : [],
+    stats,
   };
 }
 
@@ -650,9 +979,27 @@ chrome.notifications.onClicked.addListener(async (notifId) => {
   chrome.notifications.clear(notifId);
 });
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const config = await getConfig();
-  await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: config });
+chrome.runtime.onInstalled.addListener(async (details) => {
+  const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
+  const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
+  const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
+  const currentVersion = chrome.runtime.getManifest().version || "1.4.0";
+
+  let config;
+  if (details?.reason === "update" && Object.keys(existingStored).length > 0) {
+    // Promote any previously saved settings into USER_SETTINGS so future updates never overwrite them
+    const preservedOverrides = { ...existingStored, ...existingOverrides };
+    config = await persistUserConfig({ ...DEFAULT_CONFIG, ...existingStored }, preservedOverrides);
+    await pushHistory({
+      kind: "resumed",
+      gameName: "DropGuard",
+      message: \`Updated from v\${details.previousVersion || "previous"} to v\${currentVersion} — preserved your saved settings.\`,
+    });
+  } else {
+    config = await getConfig();
+    await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: config });
+  }
+
   chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
     periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(config.claimSweepIntervalMin) || 5),
   });
@@ -707,6 +1054,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === INVENTORY_SWEEP_ALARM) {
+    await applyQuietHoursSchedule(await getConfig());
     await ensureInventoryTabSweep();
     return;
   }
@@ -741,7 +1089,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     const tabId = Number(alarm.name.slice(CHECKUP_ALARM_PREFIX.length));
     const tabs = await getLockedTabs();
     const lock = tabs[tabId];
-    if (!lock || lock.status !== "paused_complete") {
+    if (!lock || lock.status !== "paused_complete" || lock.manualPaused) {
       await chrome.alarms.clear(alarm.name);
       return;
     }
@@ -776,6 +1124,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         lastCheckupAt: null,
         redirectCount: 0,
         excludedChannels: [],
+        no160pAttempts: 0,
+        no160pFallback: false,
+        nonAffiliateAttempts: 0,
+        nonAffiliateFallback: false,
         volumePercent: config.volumePercent,
       };
       tabs[targetTabId] = lock;
@@ -785,7 +1137,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (!message.stayOnCurrentUrl) {
         await chrome.tabs.update(targetTabId, {
-          url: directoryUrlForGame(lock.gameName, lock.categorySlug),
+          url: directoryUrlForGame(
+            lock.gameName,
+            lock.categorySlug,
+            config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+          ),
         });
       } else {
         try {
@@ -845,8 +1201,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (isLive && gameMatches && hasDropsTag) {
         const prevStatus = lock.status;
+        const nowTick = Date.now();
+        const prevTick = Number(lock.lastWatchTickAt) || 0;
+        if (prevTick > 0 && nowTick > prevTick) {
+          const deltaMin = (nowTick - prevTick) / 60000;
+          if (deltaMin > 0 && deltaMin <= 5) {
+            await recordStatsEvent(lock.gameName, { watchMinutes: Math.min(3, deltaMin) });
+          }
+        }
+        lock.lastWatchTickAt = nowTick;
         lock.status = "watching";
         lock.channel = channel || lock.channel;
+        if (message.has160p === true) {
+          lock.no160pAttempts = 0;
+          lock.no160pFallback = false;
+        }
+        if (message.isAffiliateOrPartner === true) {
+          lock.nonAffiliateAttempts = 0;
+          lock.nonAffiliateFallback = false;
+        }
         lock.lastReason = \`Watching \${channel} (\${detectedGame})\`;
         tabs[tabId] = lock;
         await saveLockedTabs(tabs);
@@ -858,7 +1231,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       // Streamer went offline, raided another channel, changed game, or lost DropsEnabled tag
       if (channel && !lock.excludedChannels.includes(channel)) {
-        lock.excludedChannels = [...lock.excludedChannels.slice(-15), channel];
+        lock.excludedChannels = [...lock.excludedChannels.slice(-24), channel];
       }
       tabs[tabId] = lock;
       await saveLockedTabs(tabs);
@@ -866,7 +1239,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await redirectTabToGameDirectory(
         tabId,
         lock,
-        reason || \`Channel switched away from \${lock.gameName} or dropped the DropsEnabled tag.\`
+        reason || \`Channel switched away from \${lock.gameName} or dropped the DropsEnabled tag.\`,
+        message.stalled ? "stall" : "redirect"
       );
       sendResponse({ ok: true, managed: true, action: "REDIRECTED" });
       return;
@@ -877,10 +1251,142 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const lock = tabs[tabId];
       if (lock) {
         lock.excludedChannels = [];
+        lock.no160pAttempts = 0;
+        lock.no160pFallback = false;
+        lock.nonAffiliateAttempts = 0;
+        lock.nonAffiliateFallback = false;
         tabs[tabId] = lock;
         await saveLockedTabs(tabs);
       }
       sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_NO_160P" && tabId) {
+      const config = await getConfig();
+      if (config.prefer160pFewestViewers === false) {
+        sendResponse({ ok: true, action: "DISABLED" });
+        return;
+      }
+      const tabs = await getLockedTabs();
+      const lock = tabs[tabId];
+      if (!lock || lock.status === "paused_complete") {
+        sendResponse({ ok: true, action: "IGNORED" });
+        return;
+      }
+      const ch = String(message.channel || lock.channel || "").trim().toLowerCase();
+      const lowestLabel = message.lowestHeight ? \`\${message.lowestHeight}p\` : "higher than 160p";
+
+      if (lock.no160pFallback) {
+        sendResponse({ ok: true, action: "FALLBACK_KEEP", lock });
+        return;
+      }
+
+      const nextAttempts = (lock.no160pAttempts || 0) + 1;
+      if (nextAttempts > MAX_NO_160P_ATTEMPTS) {
+        lock.no160pFallback = true;
+        lock.lastReason = \`No 160p stream found after \${MAX_NO_160P_ATTEMPTS} tries — staying on \${ch || "current stream"} (\${lowestLabel}).\`;
+        tabs[tabId] = lock;
+        await saveLockedTabs(tabs);
+        await pushHistory({
+          kind: "redirect",
+          gameName: lock.gameName,
+          message: lock.lastReason,
+        });
+        sendResponse({ ok: true, action: "FALLBACK_KEEP", lock });
+        return;
+      }
+
+      const existingExcluded = Array.isArray(lock.excludedChannels) ? lock.excludedChannels : [];
+      if (ch && !existingExcluded.includes(ch)) {
+        lock.excludedChannels = [...existingExcluded.slice(-24), ch];
+      }
+      lock.no160pAttempts = nextAttempts;
+      tabs[tabId] = lock;
+      await saveLockedTabs(tabs);
+
+      const redirected = await redirectTabToGameDirectory(
+        tabId,
+        lock,
+        \`\${ch || "Stream"} has no 160p option (lowest \${lowestLabel}). Searching for a low-viewer 160p stream (\${nextAttempts}/\${MAX_NO_160P_ATTEMPTS}).\`,
+        "redirect"
+      );
+
+      if (!redirected) {
+        const latestTabs = await getLockedTabs();
+        if (latestTabs[tabId]) {
+          latestTabs[tabId].no160pAttempts = Math.max(0, nextAttempts - 1);
+          latestTabs[tabId].lastReason = \`\${ch || "Stream"} lacks 160p (\${lowestLabel}) — waiting for cooldown to search again.\`;
+          await saveLockedTabs(latestTabs);
+        }
+        sendResponse({ ok: true, action: "COOLDOWN", lock: latestTabs[tabId] || lock });
+        return;
+      }
+
+      sendResponse({ ok: true, action: "REDIRECTED" });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_NOT_AFFILIATE" && tabId) {
+      const config = await getConfig();
+      if (config.affiliatesOnlyLowestViewers === false) {
+        sendResponse({ ok: true, action: "DISABLED" });
+        return;
+      }
+      const tabs = await getLockedTabs();
+      const lock = tabs[tabId];
+      if (!lock || lock.status === "paused_complete") {
+        sendResponse({ ok: true, action: "IGNORED" });
+        return;
+      }
+      const ch = String(message.channel || lock.channel || "").trim().toLowerCase();
+      if (lock.nonAffiliateFallback) {
+        sendResponse({ ok: true, action: "FALLBACK_KEEP", lock });
+        return;
+      }
+
+      const nextAttempts = (lock.nonAffiliateAttempts || 0) + 1;
+      if (nextAttempts > MAX_NON_AFFILIATE_ATTEMPTS) {
+        lock.nonAffiliateFallback = true;
+        lock.lastReason = \`No Affiliate/Partner stream found after \${MAX_NON_AFFILIATE_ATTEMPTS} tries — staying on \${ch || "current stream"}.\`;
+        tabs[tabId] = lock;
+        await saveLockedTabs(tabs);
+        await pushHistory({
+          kind: "redirect",
+          gameName: lock.gameName,
+          message: lock.lastReason,
+        });
+        sendResponse({ ok: true, action: "FALLBACK_KEEP", lock });
+        return;
+      }
+
+      const existingExcluded = Array.isArray(lock.excludedChannels) ? lock.excludedChannels : [];
+      if (ch && !existingExcluded.includes(ch)) {
+        lock.excludedChannels = [...existingExcluded.slice(-24), ch];
+      }
+      lock.nonAffiliateAttempts = nextAttempts;
+      tabs[tabId] = lock;
+      await saveLockedTabs(tabs);
+
+      const redirected = await redirectTabToGameDirectory(
+        tabId,
+        lock,
+        \`\${ch || "Stream"} is not a Twitch Affiliate or Partner. Searching for a low-viewer Affiliate/Partner (\${nextAttempts}/\${MAX_NON_AFFILIATE_ATTEMPTS}).\`,
+        "redirect"
+      );
+
+      if (!redirected) {
+        const latestTabs = await getLockedTabs();
+        if (latestTabs[tabId]) {
+          latestTabs[tabId].nonAffiliateAttempts = Math.max(0, nextAttempts - 1);
+          latestTabs[tabId].lastReason = \`\${ch || "Stream"} is not an Affiliate/Partner — waiting for cooldown to search again.\`;
+          await saveLockedTabs(latestTabs);
+        }
+        sendResponse({ ok: true, action: "COOLDOWN", lock: latestTabs[tabId] || lock });
+        return;
+      }
+
+      sendResponse({ ok: true, action: "REDIRECTED" });
       return;
     }
 
@@ -1024,6 +1530,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         await saveClaimLedger(ledger);
       }
 
+      await recordStatsEvent(gameName || "Unknown", { dropsClaimed: 1 });
       await pushHistory({
         kind: "claimed",
         gameName,
@@ -1086,14 +1593,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const notifId = \`dg-mention-\${Date.now()}-\${Math.random().toString(36).slice(2, 6)}\`;
       if (tabId) notificationTabMap.set(notifId, tabId);
-      chrome.notifications.create(notifId, {
-        type: "basic",
-        iconUrl: "icons/icon128.png",
-        title: \`\${sender} tagged you in #\${channel}\`,
-        message: snippet || \`@\${mentionedUser} was mentioned in chat.\`,
-        priority: 2,
-        requireInteraction: true,
-      });
+      if (!isWithinQuietHours(config)) {
+        chrome.notifications.create(notifId, {
+          type: "basic",
+          iconUrl: "icons/icon128.png",
+          title: \`\${sender} tagged you in #\${channel}\`,
+          message: snippet || \`@\${mentionedUser} was mentioned in chat.\`,
+          priority: 2,
+          requireInteraction: true,
+        });
+      }
 
       sendResponse({ ok: true });
       return;
@@ -1101,6 +1610,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message.type === "DROPGUARD_POINTS_CLAIMED") {
       const channel = message.channel || "stream";
+      const lockedForPts = tabId ? (await getLockedTabs())[tabId] : null;
+      await recordStatsEvent(lockedForPts?.gameName || channel, { channelPointsClaimed: 1 });
       await pushHistory({
         kind: "points",
         gameName: channel,
@@ -1110,55 +1621,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
-    async function parkTabOnCategoryPage(targetTabId, lock) {
-      const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
-      try {
-        const tab = await chrome.tabs.get(targetTabId);
-        const currentUrl = String(tab?.url || "").split("#")[0];
-        const targetClean = targetUrl.split("#")[0];
-        if (!tab?.discarded && currentUrl !== targetClean) {
-          // Navigating off the heavy live channel page releases HLS buffers, chat WebSockets, and React memory
-          await chrome.tabs.update(targetTabId, { url: targetUrl });
-        } else if (!tab?.discarded) {
-          chrome.tabs
-            .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: true, lock })
-            .catch(() => {});
-        }
-      } catch {
-        // Tab may have been closed
-      }
-    }
-
-    async function resumeTabOnCategoryPage(targetTabId, lock) {
-      const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
-      try {
-        const tab = await chrome.tabs.get(targetTabId);
-        const currentUrl = String(tab?.url || "").split("#")[0];
-        const isCategoryUrl = currentUrl.toLowerCase().includes("/directory/category/") || currentUrl.toLowerCase().includes("/directory/game/");
-        if (tab?.discarded || !isCategoryUrl) {
-          await chrome.tabs.update(targetTabId, { url: targetUrl });
-        } else {
-          chrome.tabs
-            .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: false, lock })
-            .catch(() => {});
-        }
-      } catch {
-        // Tab may have been closed
-      }
-    }
-
     if (message.type === "DROPGUARD_MANUAL_RESUME") {
       const targetTabId = message.tabId ?? tabId;
       const tabs = await getLockedTabs();
       const lock = tabs[targetTabId];
       if (lock) {
         lock.status = "watching";
+        lock.manualPaused = false;
+        lock.quietHoursPaused = false;
         lock.manualUnpaused = true;
+        lock.lastWatchTickAt = null;
         lock.lastReason = "Manually resumed by user";
         tabs[targetTabId] = lock;
         await saveLockedTabs(tabs);
         await scheduleAlarmsForTab(targetTabId, lock);
         await applyTabGuardFlags(targetTabId, lock);
+        await pushHistory({
+          kind: "resumed",
+          gameName: lock.gameName,
+          message: \`Resumed \${lock.gameName} lock manually.\`,
+        });
         if (message.fromChannelPlay) {
           chrome.tabs
             .sendMessage(targetTabId, { type: "DROPGUARD_SET_PAUSED", paused: false, lock })
@@ -1177,14 +1659,76 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const lock = tabs[targetTabId];
       if (lock) {
         lock.status = "paused_complete";
+        lock.manualPaused = true;
+        lock.quietHoursPaused = false;
         lock.manualUnpaused = false;
         lock.channel = "";
-        lock.lastReason = "Paused & parked on category page to save memory";
+        lock.lastWatchTickAt = null;
+        lock.lastReason = "Paused manually — click Resume to continue";
         tabs[targetTabId] = lock;
         await saveLockedTabs(tabs);
         await scheduleAlarmsForTab(targetTabId, lock);
         await applyTabGuardFlags(targetTabId, lock);
+        await pushHistory({
+          kind: "paused",
+          gameName: lock.gameName,
+          message: \`Paused \${lock.gameName} lock manually — waiting for Resume.\`,
+        });
         await parkTabOnCategoryPage(targetTabId, lock);
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_SKIP_STREAM") {
+      const targetTabId = message.tabId ?? tabId;
+      const tabs = await getLockedTabs();
+      const lock = tabs[targetTabId];
+      if (lock) {
+        const skipped = String(message.channel || lock.channel || "").trim().toLowerCase();
+        const existingExcluded = Array.isArray(lock.excludedChannels) ? lock.excludedChannels : [];
+        if (skipped && !existingExcluded.includes(skipped)) {
+          lock.excludedChannels = [...existingExcluded.slice(-24), skipped];
+        }
+        lock.status = "recovering";
+        lock.manualPaused = false;
+        lock.quietHoursPaused = false;
+        lock.manualUnpaused = true;
+        lock.no160pAttempts = 0;
+        lock.no160pFallback = false;
+        lock.nonAffiliateAttempts = 0;
+        lock.nonAffiliateFallback = false;
+        lock.channel = "";
+        lock.lastWatchTickAt = null;
+        lock.lastRedirectAt = Date.now();
+        lock.redirectCount = (lock.redirectCount || 0) + 1;
+        lock.lastReason = skipped
+          ? \`Skipped \${skipped} — finding next live stream\`
+          : "Skipping current stream — finding next live stream";
+        // Explicit user skip bypasses automatic redirect cooldown / burst backoff
+        tabRedirectHistory.delete(targetTabId);
+        tabs[targetTabId] = lock;
+        await saveLockedTabs(tabs);
+        await scheduleAlarmsForTab(targetTabId, { ...lock, status: "watching" });
+        await applyTabGuardFlags(targetTabId, { ...lock, status: "watching" });
+        await pushHistory({
+          kind: "redirect",
+          gameName: lock.gameName,
+          message: skipped
+            ? \`Skipped \${skipped} for \${lock.gameName} — switching to the next live DropsEnabled stream.\`
+            : \`Skipping to the next live \${lock.gameName} stream.\`,
+        });
+        const config = await getConfig();
+        const targetUrl = directoryUrlForGame(
+          lock.gameName,
+          lock.categorySlug,
+          config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+        );
+        try {
+          await chrome.tabs.update(targetTabId, { url: targetUrl });
+        } catch {
+          // Tab may already be closed
+        }
       }
       sendResponse({ ok: true });
       return;
@@ -1193,7 +1737,68 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "DROPGUARD_INVENTORY_REPORT") {
       const config = await getConfig();
       const report = message.report || {};
+      const nowReport = Date.now();
+      const alertHours = Math.max(1, Math.min(72, Number(config.expirationAlertHours) || 12));
+      const alertWindowMs = alertHours * 3600000;
+
+      const formatShortRemaining = (msLeft) => {
+        if (msLeft <= 0) return "Ended";
+        const minsLeft = Math.round(msLeft / 60000);
+        if (minsLeft < 60) return \`\${Math.max(1, minsLeft)}m left\`;
+        const hrsLeft = Math.floor(minsLeft / 60);
+        const remMins = minsLeft % 60;
+        if (hrsLeft < 12 && remMins > 0) return \`\${hrsLeft}h \${remMins}m\`;
+        return \`\${hrsLeft}h left\`;
+      };
+
+      const expiringSoon = (report.byGame || [])
+        .filter((g) => {
+          const hasOpen = (g.inProgressCount || 0) > 0 || (g.readyToClaimCount || 0) > 0;
+          const exp = Number(g.expiresAt);
+          return hasOpen && Number.isFinite(exp) && exp > nowReport && exp - nowReport <= alertWindowMs;
+        })
+        .sort((a, b) => Number(a.expiresAt) - Number(b.expiresAt))
+        .map((g) => {
+          const exp = Number(g.expiresAt);
+          const msLeft = exp - nowReport;
+          return {
+            gameName: g.gameName,
+            categorySlug: g.categorySlug || "",
+            expiresAt: exp,
+            hoursLeft: Math.max(0.1, Math.round(msLeft / 360000) / 10),
+            label: formatShortRemaining(msLeft),
+          };
+        });
+
+      report.expiringSoon = expiringSoon;
       await chrome.storage.local.set({ [STORAGE_KEYS.INVENTORY]: report });
+
+      // Notify once per expiring campaign with open drops
+      const rawNotifiedExp = await getNotifiedExpiring();
+      const notifiedExp = {};
+      for (const [k, ts] of Object.entries(rawNotifiedExp)) {
+        if (nowReport - Number(ts || 0) < 14 * 24 * 60 * 60 * 1000) {
+          notifiedExp[k] = ts;
+        }
+      }
+      if (config.expirationAlertsEnabled !== false) {
+        for (const item of expiringSoon) {
+          const expKey = \`\${item.gameName}::\${Math.floor(item.expiresAt / 3600000)}\`;
+          if (!notifiedExp[expKey]) {
+            notifiedExp[expKey] = nowReport;
+            await pushHistory({
+              kind: "expiring",
+              gameName: item.gameName,
+              message: \`Drops campaign ends soon (\${item.label}) — finish watching before it expires.\`,
+            });
+            await notifyUser(
+              \`Ending soon — \${item.gameName}\`,
+              \`\${item.label} before this Twitch Drops campaign expires.\`
+            );
+          }
+        }
+      }
+      await chrome.storage.local.set({ [STORAGE_KEYS.NOTIFIED_EXPIRING]: notifiedExp });
 
       // Notify once for drops at 100% that require game account linking
       const notified = await getNotifiedUnlinked();
@@ -1270,6 +1875,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (shouldPause) {
           lock.status = "paused_complete";
           lock.channel = "";
+          lock.lastWatchTickAt = null;
           lock.lastReason = \`All claimable drops collected · parked on category page to save memory · checking every \${config.checkupIntervalMin}m\`;
           tabs[id] = lock;
           await scheduleAlarmsForTab(id, lock);
@@ -1291,7 +1897,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             \`All drops claimed — \${lock.gameName}\`,
             \`Parked on the category page to save memory. DropGuard will check again in \${config.checkupIntervalMin} minutes.\`
           );
-        } else if (hasOpenClaimable && lock.status === "paused_complete") {
+        } else if (hasOpenClaimable && lock.status === "paused_complete" && !lock.manualPaused && !lock.quietHoursPaused) {
           lock.status = "watching";
           lock.manualUnpaused = false;
           lock.lastReason = "New drop campaign detected — starting a live stream";
@@ -1318,8 +1924,198 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
       await saveLockedTabs(tabs);
+      await advanceGameRotationQueue(report, config, tabs, { bypassCooldown: false });
       sendResponse({ ok: true });
       return;
+    }
+
+    async function advanceGameRotationQueue(report, config, tabs, options = {}) {
+      const { bypassCooldown = false } = options;
+      if (!config || !config.rotationQueueEnabled) return { rotated: false, reason: "Queue disabled" };
+      if (isWithinQuietHours(config) && config.quietHoursMode === "park_tabs") {
+        return { rotated: false, reason: "Quiet Hours active — tabs parked" };
+      }
+      const queue = Array.isArray(config.gameRotationQueue)
+        ? config.gameRotationQueue.map((g) => String(g || "").trim()).filter(Boolean)
+        : [];
+      if (queue.length === 0) return { rotated: false, reason: "Queue is empty" };
+
+      const now = Date.now();
+      if (!bypassCooldown && lastRotationLaunchAt && now - lastRotationLaunchAt < ROTATION_LAUNCH_COOLDOWN_MS) {
+        return { rotated: false, reason: "Rotation cooldown active" };
+      }
+
+      const maxOpenTabs = Math.max(1, Math.min(6, Number(config.rotationMaxOpenTabs) || 2));
+      const allLocks = Object.entries(tabs || {});
+      const activeWatching = allLocks.filter(([, l]) => l && l.status !== "paused_complete");
+      if (activeWatching.length >= maxOpenTabs) {
+        return { rotated: false, reason: \`Already watching \${activeWatching.length}/\${maxOpenTabs} games\` };
+      }
+
+      const normGame = (v) =>
+        String(v || "")
+          .toLowerCase()
+          .replace(/['’]/g, "")
+          .replace(/[^a-z0-9]+/g, " ")
+          .trim();
+
+      const byGame = Array.isArray(report?.byGame) ? report.byGame : [];
+      const alertWindowMs = Math.max(1, Math.min(72, Number(config.expirationAlertHours) || 12)) * 3600000;
+      const candidates = [];
+
+      for (let queueIndex = 0; queueIndex < queue.length; queueIndex += 1) {
+        const queuedGame = queue[queueIndex];
+        const qNorm = normGame(queuedGame);
+        const qSlug = slugifyGame(queuedGame);
+        if (!qNorm) continue;
+
+        const matchingLocks = allLocks.filter(([, l]) => {
+          const lNorm = normGame(l.gameName);
+          const lSlug = normGame(l.categorySlug || l.gameName);
+          return lNorm === qNorm || lSlug === qNorm || lSlug === normGame(qSlug);
+        });
+
+        // Skip if currently watching, manually paused, or parked for Quiet Hours
+        if (matchingLocks.some(([, l]) => l.status !== "paused_complete" || l.manualPaused || l.quietHoursPaused)) {
+          continue;
+        }
+
+        const matchingInv = byGame.filter((g) => {
+          const gNorm = normGame(g.gameName);
+          const gSlug = normGame(g.categorySlug || g.gameName);
+          return (
+            (gNorm && (gNorm === qNorm || gNorm.includes(qNorm) || qNorm.includes(gNorm))) ||
+            (gSlug && (gSlug === qNorm || gSlug.includes(qNorm) || qNorm.includes(gSlug)))
+          );
+        });
+        const openDrops = matchingInv.reduce(
+          (sum, g) => sum + (g.inProgressCount || 0) + (g.readyToClaimCount || 0),
+          0
+        );
+
+        // If inventory already knows this game has 0 open claimable drops, skip it
+        if (matchingInv.length > 0 && openDrops === 0) {
+          continue;
+        }
+
+        const parkedEntry = matchingLocks.find(([, l]) => l.status === "paused_complete" && !l.manualPaused);
+        if (parkedEntry && openDrops === 0 && report?.scannedAt) {
+          continue;
+        }
+
+        let soonestExpiresAt = Infinity;
+        for (const g of matchingInv) {
+          const exp = Number(g.expiresAt);
+          if (Number.isFinite(exp) && exp > now && exp < soonestExpiresAt) {
+            soonestExpiresAt = exp;
+          }
+        }
+        const isExpiringSoon =
+          config.prioritizeExpiringCampaigns !== false &&
+          openDrops > 0 &&
+          soonestExpiresAt < Infinity &&
+          soonestExpiresAt - now <= alertWindowMs;
+
+        candidates.push({
+          queuedGame,
+          qSlug,
+          parkedEntry,
+          queueIndex,
+          soonestExpiresAt,
+          isExpiringSoon,
+        });
+      }
+
+      if (candidates.length === 0) {
+        return { rotated: false, reason: "No eligible queued games to launch" };
+      }
+
+      if (config.prioritizeExpiringCampaigns !== false) {
+        candidates.sort((a, b) => {
+          if (a.isExpiringSoon !== b.isExpiringSoon) return a.isExpiringSoon ? -1 : 1;
+          if (a.isExpiringSoon && b.isExpiringSoon && a.soonestExpiresAt !== b.soonestExpiresAt) {
+            return a.soonestExpiresAt - b.soonestExpiresAt;
+          }
+          return a.queueIndex - b.queueIndex;
+        });
+      }
+
+      const winner = candidates[0];
+      const prioritySuffix = winner.isExpiringSoon ? " (prioritized — ending soon)" : "";
+
+      if (winner.parkedEntry) {
+        const [parkedIdStr, parkedLock] = winner.parkedEntry;
+        const parkedId = Number(parkedIdStr);
+        parkedLock.status = "watching";
+        parkedLock.manualUnpaused = false;
+        parkedLock.lastReason = "Started from Game Rotation Queue" + prioritySuffix;
+        tabs[parkedId] = parkedLock;
+        lastRotationLaunchAt = now;
+        await saveLockedTabs(tabs);
+        await scheduleAlarmsForTab(parkedId, parkedLock);
+        await applyTabGuardFlags(parkedId, parkedLock);
+        await resumeTabOnCategoryPage(parkedId, parkedLock);
+        await pushHistory({
+          kind: "resumed",
+          gameName: parkedLock.gameName,
+          message: \`Rotation Queue resumed \${parkedLock.gameName}\${prioritySuffix}.\`,
+        });
+        await notifyUser(
+          \`DropGuard · Rotating to \${parkedLock.gameName}\`,
+          winner.isExpiringSoon
+            ? "Prioritized from your queue because this campaign ends soon."
+            : "Resumed from your Game Rotation Queue."
+        );
+        return { rotated: true, gameName: parkedLock.gameName, action: "resumed" };
+      }
+
+      // Otherwise open a new locked tab for the chosen queued game
+      const created = await chrome.tabs.create({
+        url: directoryUrlForGame(
+          winner.queuedGame,
+          winner.qSlug,
+          config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+        ),
+        active: false,
+      });
+      if (created?.id) {
+        const newLock = {
+          tabId: created.id,
+          gameName: winner.queuedGame,
+          categorySlug: winner.qSlug,
+          channel: "",
+          status: "watching",
+          lastReason: "Opened by Game Rotation Queue" + prioritySuffix,
+          lastRefreshAt: now,
+          lastCheckupAt: null,
+          redirectCount: 0,
+          excludedChannels: [],
+          no160pAttempts: 0,
+          no160pFallback: false,
+          nonAffiliateAttempts: 0,
+          nonAffiliateFallback: false,
+          volumePercent: config.volumePercent,
+        };
+        tabs[created.id] = newLock;
+        lastRotationLaunchAt = now;
+        await saveLockedTabs(tabs);
+        await scheduleAlarmsForTab(created.id, newLock);
+        await applyTabGuardFlags(created.id, newLock);
+        await pushHistory({
+          kind: "resumed",
+          gameName: winner.queuedGame,
+          message: \`Rotation Queue opened a locked tab for \${winner.queuedGame}\${prioritySuffix}.\`,
+        });
+        await notifyUser(
+          \`DropGuard · Rotating to \${winner.queuedGame}\`,
+          winner.isExpiringSoon
+            ? "Prioritized from your queue because this campaign ends soon."
+            : "Started the next game in your rotation queue."
+        );
+        return { rotated: true, gameName: winner.queuedGame, action: "opened" };
+      }
+
+      return { rotated: false, reason: "No eligible queued games to launch" };
     }
 
     if (message.type === "DROPGUARD_BRIDGE_GET_SNAPSHOT") {
@@ -1334,13 +2130,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: false, error: "Game name is required" });
         return;
       }
+      const config = await getConfig();
       const categorySlug = message.categorySlug || slugifyGame(gameName);
       const created = await chrome.tabs.create({
-        url: directoryUrlForGame(gameName, categorySlug),
+        url: directoryUrlForGame(
+          gameName,
+          categorySlug,
+          config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false
+        ),
         active: Boolean(message.focus),
       });
       if (created?.id) {
-        const config = await getConfig();
         const tabs = await getLockedTabs();
         const lock = {
           tabId: created.id,
@@ -1353,6 +2153,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           lastCheckupAt: null,
           redirectCount: 0,
           excludedChannels: [],
+          no160pAttempts: 0,
+          no160pFallback: false,
+          nonAffiliateAttempts: 0,
+          nonAffiliateFallback: false,
           volumePercent: config.volumePercent,
         };
         tabs[created.id] = lock;
@@ -1456,12 +2260,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message.type === "DROPGUARD_BRIDGE_UPDATE_CONFIG") {
       const current = await getConfig();
-      const next = { ...current, ...(message.config || {}) };
-      await chrome.storage.local.set({ [STORAGE_KEYS.CONFIG]: next });
+      const patch = message.config || {};
+      const next = await persistUserConfig({ ...current, ...patch }, patch);
       chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
-        periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(next.claimSweepIntervalMin) || 5),
+        periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(next.claimSweepIntervalMin) || MIN_INVENTORY_SWEEP_MIN),
       });
+      if (
+        next.refreshIntervalMin !== current.refreshIntervalMin ||
+        next.checkupIntervalMin !== current.checkupIntervalMin
+      ) {
+        const locked = await getLockedTabs();
+        for (const [idStr, lock] of Object.entries(locked)) {
+          await scheduleAlarmsForTab(Number(idStr), lock);
+        }
+      }
       await enforceGuardsOnAllLockedTabs();
+      await applyQuietHoursSchedule(next);
       // Push updated config to active Twitch tabs immediately
       const twitchTabs = await chrome.tabs.query({ url: "https://www.twitch.tv/*" }).catch(() => []);
       for (const t of twitchTabs) {
@@ -1471,6 +2285,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const snapshot = await buildDashboardSnapshot();
       sendResponse({ ok: true, snapshot });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_BRIDGE_RUN_ROTATION") {
+      const config = await getConfig();
+      const tabs = await getLockedTabs();
+      const invRes = await chrome.storage.local.get(STORAGE_KEYS.INVENTORY);
+      const report = invRes[STORAGE_KEYS.INVENTORY] || { byGame: [] };
+      const result = await advanceGameRotationQueue(report, config, tabs, { bypassCooldown: true });
+      const snapshot = await buildDashboardSnapshot();
+      sendResponse({ ok: true, result, snapshot });
       return;
     }
 
@@ -1511,12 +2336,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     autoOpenInventoryTab: ${config.autoOpenInventoryTab},
     chatMentionAlertsEnabled: ${config.chatMentionAlertsEnabled},
     twitchUsernameOverride: ${JSON.stringify(config.twitchUsernameOverride)},
+    skipPaidSubCampaigns: ${config.skipPaidSubCampaigns},
+    smartStallDetection: ${config.smartStallDetection},
+    prefer160pFewestViewers: ${config.prefer160pFewestViewers !== false},
+    affiliatesOnlyLowestViewers: ${config.affiliatesOnlyLowestViewers !== false},
+    gameStreamerRules: ${JSON.stringify(config.gameStreamerRules || {})},
+    expirationAlertsEnabled: ${config.expirationAlertsEnabled !== false},
+    expirationAlertHours: ${Math.max(1, Math.min(72, Number(config.expirationAlertHours) || 12))},
+    prioritizeExpiringCampaigns: ${config.prioritizeExpiringCampaigns !== false},
   };
   let statusBannerEl = null;
   let lastObservedUrl = location.href;
   let pageEnteredAt = Date.now();
   let lastPickAttemptAt = 0;
   let failStreak = 0;
+  let lastVideoTime = -1;
+  let lastVideoProgressAt = 0;
+  let stallSoftRetryAt = 0;
+  let stallChannel = "";
+  let playerErrorStreak = 0;
+  let playerErrorRetryClicked = false;
   let dirObserver = null;
   let dirRetryTimer = null;
   let chatObserver = null;
@@ -1525,7 +2364,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const recentMentionDedup = new Map();
   let detectedTwitchLogin = "";
   let qualityAppliedForChannel = "";
+  let qualityCheckedForChannel = "";
+  let qualityHas160p = null;
+  let qualityLowestHeight = 0;
+  let qualityCheckAttempts = 0;
+  let qualityWaitingFor160pCooldown = false;
   let qualityApplying = false;
+  let nonAffiliateWaitingForCooldown = false;
+  let detectedAffiliateRole = "";
+  let lowViewerSortAttemptedForPath = "";
   let lastPointsClaimAt = 0;
   let inventoryFollowUpTimer = null;
   let isInventoryScanning = false;
@@ -1662,15 +2509,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   }
 
-  // Actively select 160p (or lowest available resolution) in Twitch's player quality menu
+  // Actively select 160p (or lowest available resolution) in Twitch's player quality menu,
+  // and optionally switch away if a low-viewer stream has no 160p transcode option.
   function ensureLowestVideoQuality(channel) {
-    if (!currentConfig.keepStreamQualityLowest || !channel) return;
-    if (qualityAppliedForChannel === channel || qualityApplying) return;
+    const shouldCheck = currentConfig.keepStreamQualityLowest || currentConfig.prefer160pFewestViewers;
+    if (!shouldCheck || !channel) return;
+    if (qualityCheckedForChannel === channel || qualityApplying) return;
+    if (qualityCheckAttempts >= 3 && qualityAppliedForChannel === channel) return;
 
     const settingsBtn = document.querySelector('[data-a-target="player-settings-button"]');
     if (!settingsBtn) return;
 
     qualityApplying = true;
+    qualityCheckAttempts += 1;
     try {
       settingsBtn.click();
     } catch {
@@ -1700,6 +2551,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         let targetOpt = null;
         let lowestHeight = Infinity;
+        const availableHeights = [];
 
         for (const opt of options) {
           const container = opt.closest('[data-a-target="player-settings-submenu-quality-option"]') || opt;
@@ -1707,22 +2559,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const resMatch = label.match(/(\\d{3,4})p/i);
           if (!resMatch) continue;
           const height = Number(resMatch[1]);
+          if (!availableHeights.includes(height)) {
+            availableHeights.push(height);
+          }
           if (height === 160) {
             targetOpt = opt;
             lowestHeight = 160;
-            break;
-          }
-          if (height < lowestHeight) {
+          } else if (height < lowestHeight) {
             lowestHeight = height;
             targetOpt = opt;
           }
         }
 
-        if (targetOpt) {
+        const has160p = availableHeights.includes(160);
+        if (currentConfig.keepStreamQualityLowest && targetOpt && qualityAppliedForChannel !== channel) {
           try {
             targetOpt.click();
           } catch {}
           qualityAppliedForChannel = channel;
+        }
+
+        if (availableHeights.length > 0) {
+          availableHeights.sort((a, b) => a - b);
+          qualityCheckedForChannel = channel;
+          qualityHas160p = has160p;
+          qualityLowestHeight = lowestHeight;
+
+          if (currentConfig.prefer160pFewestViewers && !has160p && !currentLock?.no160pFallback) {
+            safeSendMessage(
+              {
+                type: "DROPGUARD_NO_160P",
+                channel,
+                lowestHeight,
+                availableHeights,
+              },
+              (res) => {
+                if (!res) return;
+                if (res.action === "COOLDOWN") {
+                  qualityWaitingFor160pCooldown = true;
+                } else if (res.action === "FALLBACK_KEEP") {
+                  qualityWaitingFor160pCooldown = false;
+                  if (currentLock) currentLock.no160pFallback = true;
+                }
+              }
+            );
+          } else if (has160p) {
+            qualityWaitingFor160pCooldown = false;
+          }
         }
 
         // Close the settings popover cleanly
@@ -1730,7 +2613,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try { settingsBtn.click(); } catch {}
           qualityApplying = false;
         }, 120);
-      }, 180);
+      }, 240);
     }, 180);
   }
 
@@ -1788,11 +2671,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               video.pause();
             } else {
               currentLock.status = "watching";
+              currentLock.manualPaused = false;
               currentLock.manualUnpaused = true;
               safeSendMessage({ type: "DROPGUARD_MANUAL_RESUME" });
               renderStatusBanner(
-                \`DropGuard · \${currentLock.gameName} manually resumed (all drops claimed)\`,
-                { actionLabel: "Pause", onAction: () => triggerManualPause() }
+                \`DropGuard · \${currentLock.gameName} manually resumed\`,
+                [
+                  { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
+                  { actionLabel: "Pause", onAction: () => triggerManualPause() },
+                ]
               );
             }
           }
@@ -1860,9 +2747,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   }
 
+  function triggerSkipStream() {
+    if (!currentLock) return;
+    const skippedChannel = detectCurrentChannelSlug() || currentLock.channel || "";
+    currentLock.status = "recovering";
+    currentLock.manualPaused = false;
+    currentLock.manualUnpaused = true;
+    renderStatusBanner(
+      skippedChannel
+        ? \`DropGuard · Skipping \${skippedChannel} — finding next \${currentLock.gameName} stream...\`
+        : \`DropGuard · Skipping to next \${currentLock.gameName} stream...\`
+    );
+    safeSendMessage({ type: "DROPGUARD_SKIP_STREAM", channel: skippedChannel });
+  }
+
   function triggerManualResume() {
     if (!currentLock) return;
     currentLock.status = "watching";
+    currentLock.manualPaused = false;
     currentLock.manualUnpaused = true;
     const onDir = isDirectoryCategoryPage();
     safeSendMessage({ type: "DROPGUARD_MANUAL_RESUME", fromChannelPlay: !onDir });
@@ -1877,7 +2779,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     renderStatusBanner(
       \`DropGuard · \${currentLock.gameName} manually resumed\`,
-      { actionLabel: "Pause", onAction: () => triggerManualPause() }
+      [
+        { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
+        { actionLabel: "Pause", onAction: () => triggerManualPause() },
+      ]
     );
   }
 
@@ -1885,12 +2790,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!currentLock) return;
     dgAutoPauseGuardUntil = Date.now() + 2000;
     currentLock.status = "paused_complete";
+    currentLock.manualPaused = true;
     currentLock.manualUnpaused = false;
     disconnectDirectoryObserver();
     releaseIdleVideoBuffers();
     safeSendMessage({ type: "DROPGUARD_MANUAL_PAUSE" });
     renderStatusBanner(
-      \`DropGuard · \${currentLock.gameName} paused · parking on category page...\`,
+      \`DropGuard · \${currentLock.gameName} paused (manual) — click Resume to continue\`,
       { actionLabel: "Resume", onAction: () => triggerManualResume() }
     );
   }
@@ -2135,7 +3041,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
-    const sig = \`\${text}|\${action?.actionLabel || ""}\`;
+    const actionsList = Array.isArray(action)
+      ? action.filter((a) => a && a.actionLabel && typeof a.onAction === "function")
+      : action && action.actionLabel && typeof action.onAction === "function"
+        ? [action]
+        : [];
+
+    const sig = \`\${text}|\${actionsList.map((a) => a.actionLabel).join(",")}\`;
     if (statusBannerEl && lastBannerSignature === sig) {
       return;
     }
@@ -2147,7 +3059,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       statusBannerEl.style.cssText =
         "position:fixed;bottom:16px;right:16px;z-index:999999;background:#131822;color:#f1f5f9;" +
         "border:1px solid #323d52;border-radius:10px;padding:10px 14px;font:500 12px/1.4 system-ui,sans-serif;" +
-        "box-shadow:0 8px 24px rgba(0,0,0,0.45);max-width:360px;display:flex;align-items:center;gap:10px;";
+        "box-shadow:0 8px 24px rgba(0,0,0,0.45);max-width:460px;display:flex;align-items:center;gap:8px;";
       document.body.appendChild(statusBannerEl);
     }
 
@@ -2157,15 +3069,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     span.style.flex = "1";
     statusBannerEl.appendChild(span);
 
-    if (action && action.actionLabel && typeof action.onAction === "function") {
+    for (const act of actionsList) {
       const btn = document.createElement("button");
-      btn.textContent = action.actionLabel;
+      btn.textContent = act.actionLabel;
+      const isSecondary = act.variant === "secondary";
       btn.style.cssText =
-        "background:#7c3aed;color:#fff;border:none;border-radius:6px;padding:5px 10px;" +
+        (isSecondary
+          ? "background:#1e293b;color:#e2e8f0;border:1px solid #334155;"
+          : "background:#7c3aed;color:#fff;border:none;") +
+        "border-radius:6px;padding:5px 10px;" +
         "font:600 11px/1 system-ui,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;";
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        action.onAction();
+        act.onAction();
       });
       statusBannerEl.appendChild(btn);
     }
@@ -2229,6 +3145,81 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return Boolean(liveIndicator || (video && video.readyState >= 1));
   }
 
+  function parseViewerCount(rawText) {
+    const cleaned = String(rawText || "").replace(/\\u00a0/g, " ").trim();
+    if (!cleaned || /\\d+:\\d+/.test(cleaned) || /%/.test(cleaned)) return Number.MAX_SAFE_INTEGER;
+    const match = cleaned.match(/^([\\d.,\\s]+)\\s*([kKmMbB])?\\b/);
+    if (!match) return Number.MAX_SAFE_INTEGER;
+    let numStr = match[1].replace(/\\s+/g, "");
+    const suffix = (match[2] || "").toLowerCase();
+    if (suffix) {
+      numStr = numStr.replace(",", ".");
+    } else if (/^\\d{1,3}(?:[.,]\\d{3})+$/.test(numStr)) {
+      numStr = numStr.replace(/[.,]/g, "");
+    } else {
+      numStr = numStr.replace(",", ".");
+    }
+    const value = Number(numStr);
+    if (!Number.isFinite(value)) return Number.MAX_SAFE_INTEGER;
+    const mult = suffix === "k" ? 1000 : suffix === "m" ? 1000000 : suffix === "b" ? 1000000000 : 1;
+    return Math.max(0, Math.round(value * mult));
+  }
+
+  function extractCardViewerCount(root) {
+    if (!root) return Number.MAX_SAFE_INTEGER;
+    const viewerSelectors = [
+      '.tw-media-card-stat',
+      '[data-a-target="animated-channel-viewers-count"]',
+      '[data-a-target="preview-card-image-link"] .tw-media-card-stat',
+      '[data-a-target="preview-card-image-link"] div',
+      '[data-a-target="preview-card-image-link"] span',
+    ];
+    for (const sel of viewerSelectors) {
+      const nodes = root.querySelectorAll(sel);
+      for (const node of nodes) {
+        const txt = (node.textContent || "").trim();
+        if (!txt || txt.length > 32) continue;
+        if (!/^\\d[\\d.,\\s]*[kKmMbB]?\\s*(?:viewers?|tittare|zuschauer|spectateurs|espectadores|spettatori|зрител\\S*|視聴\\S*|명|觀眾|观众)?$/i.test(txt)) {
+          continue;
+        }
+        const parsed = parseViewerCount(txt);
+        if (parsed < Number.MAX_SAFE_INTEGER) return parsed;
+      }
+    }
+    return Number.MAX_SAFE_INTEGER;
+  }
+
+  function normalizeChannelSlug(raw) {
+    return String(raw || "")
+      .trim()
+      .replace(/^https?:\\/\\/(?:www\\.)?twitch\\.tv\\//i, "")
+      .replace(/[/?#].*$/, "")
+      .replace(/^@+/, "")
+      .toLowerCase();
+  }
+
+  function getStreamerRulesForGame(gameName, categorySlug) {
+    const map = currentConfig.gameStreamerRules;
+    if (!map || typeof map !== "object") return { preferred: [], blocked: [] };
+    const targetName = matcher.normalizeGameName(gameName || "");
+    const targetSlug = matcher.normalizeGameName(categorySlug || gameName || "");
+    for (const [key, entry] of Object.entries(map)) {
+      const kNorm = matcher.normalizeGameName(key);
+      if (!kNorm || !entry || typeof entry !== "object") continue;
+      if (kNorm === targetName || kNorm === targetSlug) {
+        return {
+          preferred: Array.isArray(entry.preferred)
+            ? entry.preferred.map(normalizeChannelSlug).filter(Boolean)
+            : [],
+          blocked: Array.isArray(entry.blocked)
+            ? entry.blocked.map(normalizeChannelSlug).filter(Boolean)
+            : [],
+        };
+      }
+    }
+    return { preferred: [], blocked: [] };
+  }
+
   function findDirectoryStreamCandidates() {
     const seen = new Set();
     const results = [];
@@ -2290,6 +3281,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
 
+      const viewers = extractCardViewerCount(root);
       seen.add(channel);
       results.push({
         channel,
@@ -2297,6 +3289,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         href: \`https://www.twitch.tv/\${channel}\`,
         matchedDropsLabel,
         hasLiveBadge,
+        viewers,
       });
     };
 
@@ -2337,6 +3330,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           href: \`https://www.twitch.tv/\${channel}\`,
           matchedDropsLabel,
           hasLiveBadge: true,
+          viewers: extractCardViewerCount(container),
         });
       }
     }
@@ -2348,7 +3342,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     lastPickAttemptAt = Date.now();
     // Disconnect BEFORE mutating the status banner so our own DOM write cannot re-trigger the observer
     disconnectDirectoryObserver();
-    renderStatusBanner(\`DropGuard · Starting \${candidate.channel} for \${currentLock.gameName} (\${tagLabel})\`);
+    const viewerNote =
+      Number.isFinite(candidate.viewers) && candidate.viewers < Number.MAX_SAFE_INTEGER
+        ? \` · \${candidate.viewers} viewers\`
+        : "";
+    renderStatusBanner(\`DropGuard · Starting \${candidate.channel} for \${currentLock.gameName} (\${tagLabel}\${viewerNote})\`);
 
     safeSendMessage({
       type: "DROPGUARD_LAUNCHING_STREAM",
@@ -2409,8 +3407,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       disconnectDirectoryObserver();
       releaseIdleVideoBuffers();
       renderStatusBanner(
-        \`DropGuard · \${currentLock.gameName} complete · Parked to save memory (hourly checkup active)\`,
-        { actionLabel: "Start stream", onAction: () => triggerManualResume() }
+        currentLock.manualPaused
+          ? \`DropGuard · \${currentLock.gameName} paused (manual) — click Resume to continue\`
+          : \`DropGuard · \${currentLock.gameName} complete · Parked to save memory (hourly checkup active)\`,
+        {
+          actionLabel: currentLock.manualPaused ? "Resume" : "Start stream",
+          onAction: () => triggerManualResume(),
+        }
       );
       return;
     }
@@ -2427,7 +3430,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     const onDropsFilteredUrl = /[?&]filter=drops\\b/i.test(location.search);
+    const onLowViewerSortUrl = /[?&]sort=VIEWER_COUNT_ASC\\b/i.test(location.search);
+    const wantLowViewerSort =
+      currentConfig.prefer160pFewestViewers !== false ||
+      currentConfig.affiliatesOnlyLowestViewers !== false;
     const excluded = new Set((currentLock.excludedChannels || []).map((c) => c.toLowerCase()));
+
+    // Ensure the directory uses Twitch's lowest-viewer sort once per category page when prioritizing 160p with fewest viewers
+    const categoryPath = location.pathname.toLowerCase();
+    if (
+      wantLowViewerSort &&
+      !onLowViewerSortUrl &&
+      lowViewerSortAttemptedForPath !== categoryPath &&
+      Date.now() - pageEnteredAt > 1500
+    ) {
+      lowViewerSortAttemptedForPath = categoryPath;
+      const nextUrl = new URL(location.href);
+      nextUrl.searchParams.set("filter", "drops");
+      nextUrl.searchParams.set("sort", "VIEWER_COUNT_ASC");
+      lastPickAttemptAt = Date.now();
+      location.assign(nextUrl.toString());
+      return;
+    }
 
     // Prefer explicit DropsEnabled-tag match first, then trust Twitch's ?filter=drops server filter
     const eligibleTagged = candidates.filter((c) => Boolean(c.matchedDropsLabel));
@@ -2438,6 +3462,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!onDropsFilteredUrl && Date.now() - pageEnteredAt > 3000) {
         const nextUrl = new URL(location.href);
         nextUrl.searchParams.set("filter", "drops");
+        if (wantLowViewerSort) {
+          nextUrl.searchParams.set("sort", "VIEWER_COUNT_ASC");
+        }
         lastPickAttemptAt = Date.now();
         location.assign(nextUrl.toString());
         return;
@@ -2448,34 +3475,66 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
-    const priorityList = Array.isArray(currentConfig.priorityDropsTags)
-      ? currentConfig.priorityDropsTags
-      : ["DropsAktiverat", "DropsEnabled"];
+    const priorityList =
+      Array.isArray(currentConfig.priorityDropsTags) && currentConfig.priorityDropsTags.length > 0
+        ? currentConfig.priorityDropsTags
+        : ["${DEFAULT_DROPS_TAG}"];
 
-    let freshPool = pool.filter((c) => !excluded.has(c.channel));
+    const streamerRules = getStreamerRulesForGame(currentLock.gameName, currentLock.categorySlug);
+    const blockedSet = new Set(streamerRules.blocked);
+    const preferredOrder = new Map();
+    streamerRules.preferred.forEach((ch, idx) => {
+      if (!preferredOrder.has(ch)) preferredOrder.set(ch, idx);
+    });
+
+    // Always exclude blocklisted channels even if excludedChannels resets
+    const unblockedPool = pool.filter((c) => !blockedSet.has(String(c.channel || "").toLowerCase()));
+    if (unblockedPool.length === 0) {
+      renderStatusBanner(\`DropGuard · All live Drops streams for \${currentLock.gameName} are on your blocklist.\`);
+      return;
+    }
+
+    let freshPool = unblockedPool.filter((c) => !excluded.has(c.channel));
     if (freshPool.length === 0) {
-      // Reset exclusion list so we never get stuck on an empty list forever
-      freshPool = pool;
+      // Reset exclusion list so we never get stuck on an empty list forever (blocklist stays enforced)
+      freshPool = unblockedPool;
       currentLock.excludedChannels = [];
+      currentLock.no160pAttempts = 0;
+      currentLock.no160pFallback = false;
+      currentLock.nonAffiliateAttempts = 0;
+      currentLock.nonAffiliateFallback = false;
       safeSendMessage({ type: "DROPGUARD_CLEAR_EXCLUDED" });
     }
 
-    // Sort by preferred tag priority first: DropsAktiverat -> DropsEnabled -> other localized tags -> filter=drops
+    // 1. Pinned preferred streamers for this game always come first (in user's exact order).
+    // 2. Next, if prioritizing 160p with fewest viewers, sort by viewer count ascending.
+    // 3. Otherwise sort by preferred Drop-tag language priority (default: DropsEnabled).
     const rankedPool = freshPool
-      .map((candidate, index) => ({
-        candidate,
-        index,
-        priority: candidate.matchedDropsLabel
-          ? matcher.getTagPriority(candidate.matchedDropsLabel, priorityList)
-          : priorityList.length + 2,
-      }))
+      .map((candidate, index) => {
+        const ch = String(candidate.channel || "").toLowerCase();
+        const prefRank = preferredOrder.has(ch) ? preferredOrder.get(ch) : Number.MAX_SAFE_INTEGER;
+        return {
+          candidate,
+          index,
+          prefRank,
+          viewers: Number.isFinite(candidate.viewers) ? candidate.viewers : Number.MAX_SAFE_INTEGER,
+          priority: candidate.matchedDropsLabel
+            ? matcher.getTagPriority(candidate.matchedDropsLabel, priorityList)
+            : priorityList.length + 2,
+        };
+      })
       .sort((a, b) => {
+        if (a.prefRank !== b.prefRank) return a.prefRank - b.prefRank;
+        if (wantLowViewerSort && a.viewers !== b.viewers) return a.viewers - b.viewers;
         if (a.priority !== b.priority) return a.priority - b.priority;
         return a.index - b.index;
       });
 
     const pick = rankedPool[0].candidate;
-    launchStreamCandidate(pick, pick.matchedDropsLabel || "filter=drops");
+    const tagDisplay = preferredOrder.has(String(pick.channel || "").toLowerCase())
+      ? \`★ Preferred · \${pick.matchedDropsLabel || "filter=drops"}\`
+      : pick.matchedDropsLabel || "filter=drops";
+    launchStreamCandidate(pick, tagDisplay);
   }
 
   function extractSlugFromCategoryLink(el) {
@@ -2491,6 +3550,122 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const LINK_REQUIRED_TEXT_RE = /(link account|link your account|account link|connect account|connect your|anslut konto|koppla konto|koppla ditt|verknüpfen|lier votre compte|conectar cuenta|connetti account)/i;
   const ERROR_TOAST_TEXT_RE = /(something went wrong|unable to claim|could not claim|error claiming|try again later|not eligible|expired|no longer available|has ended|något gick fel|kunde inte hämta|utgången|inte längre tillgänglig)/i;
   const PERMANENT_ERROR_TEXT_RE = /(expired|no longer available|has ended|not eligible|already claimed|utgången|inte längre tillgänglig|avslutad|redan hämtad|link account|connect account|anslut|koppla)/i;
+  const ALWAYS_PAID_CAMPAIGN_RE = /(support a streamer|gift a sub|gift sub|gifted sub|buy a sub|purchase a sub|new paid sub|recurring sub|paid subscription|stöd en streamare|gåvoprenumeration|ge bort en prenumeration|abo verschenken|sub verschenken|abonnements? offerts?|offrir un abonnement|regala una suscripci|regalar suscripci|regala un abbonamento|dar uma assinatura|presentear.*assinatura)/i;
+  const SUB_ACTION_RE = /(subscribe to earn|purchase or gift|buy or gift|prenumerera för att|abonniere.*erhalten|suscríbete para|iscriviti per|assine para)/i;
+  const PLAYER_ERROR_TEXT_RE = /(there was a network error|error\\s*#(?:1000|2000|3000|4000|5000)|something went wrong.*player|playback error|ett nätverksfel|nätverksfel|es ist ein netzwerkfehler|erreur réseau|error de red)/i;
+  const PLAYER_RETRY_LABEL_RE = /(try again|reload|retry|försök igen|ladda om|erneut versuchen|réessayer|reintentar)/i;
+  const STALL_THRESHOLD_MS = 45000;
+  const STALL_ESCALATE_MS = 30000;
+
+  function isPaidSubCampaignText(text) {
+    const clean = String(text || "");
+    if (!clean) return false;
+    return ALWAYS_PAID_CAMPAIGN_RE.test(clean) || SUB_ACTION_RE.test(clean);
+  }
+
+  function resetStallTracking(channel) {
+    stallChannel = channel || "";
+    lastVideoTime = -1;
+    lastVideoProgressAt = 0;
+    stallSoftRetryAt = 0;
+    playerErrorStreak = 0;
+    playerErrorRetryClicked = false;
+  }
+
+  function checkPlayerErrorOrStall(channel) {
+    if (!currentConfig.smartStallDetection) return { stalled: false, recovering: false, reason: "" };
+    if (currentLock?.status !== "watching") return { stalled: false, recovering: false, reason: "" };
+    if (stallChannel !== channel) {
+      resetStallTracking(channel);
+    }
+
+    const now = Date.now();
+    const msSinceEnter = now - pageEnteredAt;
+    if (msSinceEnter < 20000) return { stalled: false, recovering: false, reason: "" };
+
+    // 1. Check Twitch player error overlays (e.g. Error #2000/#3000/#4000 or network error)
+    const errorOverlays = document.querySelectorAll(
+      '[data-a-target="video-player__error"], [data-a-target="player-overlay-error"], [data-a-target="player-overlay-content-gate"], .player-error'
+    );
+    for (const overlay of errorOverlays) {
+      const txt = (overlay.textContent || "").trim();
+      if (!txt || !PLAYER_ERROR_TEXT_RE.test(txt)) continue;
+      if (!playerErrorRetryClicked) {
+        const retryBtn = Array.from(overlay.querySelectorAll("button")).find((b) =>
+          PLAYER_RETRY_LABEL_RE.test((b.textContent || b.getAttribute("aria-label") || "").trim())
+        );
+        if (retryBtn) {
+          playerErrorRetryClicked = true;
+          try { retryBtn.click(); } catch {}
+          return {
+            stalled: false,
+            recovering: true,
+            reason: \`Player error detected on \${channel} — retrying playback...\`,
+          };
+        }
+      }
+      playerErrorStreak += 1;
+      if (playerErrorStreak >= 2) {
+        resetStallTracking(channel);
+        return {
+          stalled: true,
+          recovering: false,
+          reason: \`\${channel} hit a persistent Twitch player error. Switching to another \${currentLock.gameName} stream.\`,
+        };
+      }
+      return {
+        stalled: false,
+        recovering: true,
+        reason: \`Player error detected on \${channel} — verifying...\`,
+      };
+    }
+    playerErrorStreak = 0;
+
+    // 2. Check frozen <video> playback (currentTime not advancing for >= 45s)
+    const video = document.querySelector("video");
+    if (!video || video.ended) return { stalled: false, recovering: false, reason: "" };
+
+    const cur = Number(video.currentTime) || 0;
+    if (lastVideoTime < 0 || Math.abs(cur - lastVideoTime) > 0.25) {
+      lastVideoTime = cur;
+      lastVideoProgressAt = now;
+      stallSoftRetryAt = 0;
+      return { stalled: false, recovering: false, reason: "" };
+    }
+
+    if (now - lastVideoProgressAt < STALL_THRESHOLD_MS) {
+      return { stalled: false, recovering: false, reason: "" };
+    }
+
+    // Step 1: gentle in-page play nudge before leaving the channel
+    if (!stallSoftRetryAt) {
+      stallSoftRetryAt = now;
+      try {
+        video.play().catch(() => {});
+      } catch {}
+      return {
+        stalled: false,
+        recovering: true,
+        reason: \`Playback stalled on \${channel} — nudging player...\`,
+      };
+    }
+
+    // Step 2: still frozen after grace period — switch channel via rate-limited recovery
+    if (now - stallSoftRetryAt >= STALL_ESCALATE_MS) {
+      resetStallTracking(channel);
+      return {
+        stalled: true,
+        recovering: false,
+        reason: \`\${channel} video playback stalled for over 75s. Switching to another \${currentLock.gameName} stream.\`,
+      };
+    }
+
+    return {
+      stalled: false,
+      recovering: true,
+      reason: \`Playback still stalled on \${channel} — preparing switch...\`,
+    };
+  }
 
   function normalizeDropKeyPart(value) {
     return String(value || "")
@@ -2553,6 +3728,73 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  function extractCampaignExpiration(container, sectionText) {
+    const now = Date.now();
+    const maxFutureMs = 60 * 24 * 60 * 60 * 1000;
+    const endKeywordRe = /(end|ends|ending|expire|expires|until|deadline|slutar|slutade|utgång|t\\.o\\.m|bis|fin|hasta|fino|até)/i;
+
+    const formatLabel = (ts) => {
+      const msLeft = ts - now;
+      const minsLeft = Math.max(1, Math.round(msLeft / 60000));
+      if (minsLeft < 60) return minsLeft + "m left";
+      const hrsLeft = Math.floor(minsLeft / 60);
+      if (hrsLeft < 48) {
+        const remMins = minsLeft % 60;
+        return hrsLeft < 12 && remMins > 0 ? hrsLeft + "h " + remMins + "m" : hrsLeft + "h left";
+      }
+      const daysLeft = Math.floor(hrsLeft / 24);
+      const remHrs = hrsLeft % 24;
+      return remHrs > 0 ? daysLeft + "d " + remHrs + "h" : daysLeft + "d left";
+    };
+
+    let bestTs = Infinity;
+
+    if (container && typeof container.querySelectorAll === "function") {
+      const times = Array.from(container.querySelectorAll("time[datetime]"));
+      for (const t of times) {
+        const dt = Date.parse(t.getAttribute("datetime") || "");
+        if (!Number.isFinite(dt) || dt <= now || dt > now + maxFutureMs) continue;
+        const ctx = ((t.parentElement?.textContent || "") + " " + (t.getAttribute("aria-label") || "")).toLowerCase();
+        if (endKeywordRe.test(ctx) || times.length === 1) {
+          if (dt < bestTs) bestTs = dt;
+        }
+      }
+    }
+
+    if (bestTs === Infinity && sectionText) {
+      const text = String(sectionText);
+      const relMatch = text.match(
+        /(?:ends?\\s+in|expires?\\s+in|slutar\\s+om|endet\\s+in|fin\\s+dans|termina\\s+en|in)\\s+(?:(\\d+)\\s*(?:d|days?|dagar|tage?)\\s*)?(?:(\\d+)\\s*(?:h|hr|hrs|hours?|tim|timmar|std|stunden?)\\s*)?(?:(\\d+)\\s*(?:m|min|mins|minutes?|minuter))?/i
+      );
+      if (relMatch && (relMatch[1] || relMatch[2] || relMatch[3])) {
+        const days = Number(relMatch[1] || 0);
+        const hrs = Number(relMatch[2] || 0);
+        const mins = Number(relMatch[3] || 0);
+        const deltaMs = ((days * 24 + hrs) * 60 + mins) * 60000;
+        if (deltaMs > 0 && deltaMs <= maxFutureMs) {
+          bestTs = now + deltaMs;
+        }
+      }
+
+      if (bestTs === Infinity) {
+        const dateClause = text.match(
+          /(?:ends?|expires?|until|deadline|slutar|t\\.o\\.m|bis|fin|hasta|fino|até)[:\\s]+([A-Za-z0-9,./:\\-\\s]{6,34})/i
+        );
+        if (dateClause && dateClause[1]) {
+          const parsed = Date.parse(dateClause[1].trim());
+          if (Number.isFinite(parsed) && parsed > now && parsed <= now + maxFutureMs) {
+            bestTs = parsed;
+          }
+        }
+      }
+    }
+
+    if (bestTs < Infinity) {
+      return { expiresAt: bestTs, expiresLabel: formatLabel(bestTs) };
+    }
+    return null;
+  }
+
   function isOldUnclaimableOrMissedButton(button, card) {
     if (!button || !button.isConnected) return true;
     if (button.disabled || button.getAttribute("aria-disabled") === "true") return true;
@@ -2570,6 +3812,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (cardText.length <= 1200) {
         if (OLD_OR_UNCLAIMABLE_TEXT_RE.test(cardText)) return true;
         if (LINK_REQUIRED_TEXT_RE.test(cardText)) return true;
+        if (currentConfig.skipPaidSubCampaigns !== false && isPaidSubCampaignText(cardText)) return true;
         if (hasPastEndTimestamp(card)) return true;
 
         // If the card explicitly shows a single incomplete percentage (<100%), it isn't ready to claim
@@ -2858,6 +4101,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const linkRequired = [];
       const byGameMap = new Map();
+      let paidSubSkipped = 0;
 
       // Only inspect LEAF campaign containers (exactly 1 category link inside) so one game's % never leaks onto another!
       const allContainers = Array.from(
@@ -2870,7 +4114,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (txt.length > 2200) return false;
         return (
           /\\d{1,3}\\s*%/.test(txt) ||
-          Boolean(el.querySelector("button"))
+          Boolean(el.querySelector("button")) ||
+          isPaidSubCampaignText(txt)
         );
       });
 
@@ -2904,7 +4149,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           readyToClaimCount: 0,
           linkRequiredCount: 0,
           claimedCount: 0,
+          paidSubOnlyCount: 0,
+          expiresAt: null,
+          expiresLabel: "",
         };
+
+        const sectionText = container.textContent || "";
+        const isPaidSubOnly =
+          currentConfig.skipPaidSubCampaigns !== false && isPaidSubCampaignText(sectionText);
+
+        if (isPaidSubOnly) {
+          entry.paidSubOnlyCount += 1;
+          paidSubSkipped += 1;
+          byGameMap.set(key, entry);
+          continue;
+        }
 
         const activeClaimBtns = Array.from(container.querySelectorAll("button")).filter((btn) => {
           const dropCard =
@@ -2918,11 +4177,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           entry.readyToClaimCount += activeClaimBtns.length;
         }
 
-        const sectionText = container.textContent || "";
         const isExpiredOrMissedContainer =
           isElementInsideNonClaimableSection(container) ||
           OLD_OR_UNCLAIMABLE_TEXT_RE.test(sectionText) ||
           hasPastEndTimestamp(container);
+
+        if (!isExpiredOrMissedContainer) {
+          const expInfo = extractCampaignExpiration(container, sectionText);
+          if (expInfo && (!entry.expiresAt || expInfo.expiresAt < entry.expiresAt)) {
+            entry.expiresAt = expInfo.expiresAt;
+            entry.expiresLabel = expInfo.expiresLabel;
+          }
+        }
 
         const percentMatches = Array.from(sectionText.matchAll(/(\\d{1,3})\\s*%/g));
         const inProgressPctCount = isExpiredOrMissedContainer
@@ -2958,6 +4224,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           scannedAt: Date.now(),
           inProgressSectionParsed: inProgSection.parsed,
           inProgressSectionText: inProgSection.text,
+          paidSubSkipped,
           linkRequired,
           byGame: Array.from(byGameMap.values()),
         },
@@ -3000,7 +4267,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (currentLock.status === "paused_complete") {
       renderStatusBanner(
-        \`DropGuard · \${currentLock.gameName} complete · Paused (hourly checkup active)\`,
+        currentLock.manualPaused
+          ? \`DropGuard · \${currentLock.gameName} paused (manual) — click Resume to continue\`
+          : \`DropGuard · \${currentLock.gameName} complete · Paused (hourly checkup active)\`,
         { actionLabel: "Resume", onAction: () => triggerManualResume() }
       );
       return;
@@ -3010,7 +4279,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const msSinceEnter = Date.now() - pageEnteredAt;
     if (msSinceEnter < 14000) {
       renderStatusBanner(
-        \`DropGuard · Loading \${channel} for \${currentLock.gameName} (Vol \${currentConfig.volumePercent}%)...\`
+        \`DropGuard · Loading \${channel} for \${currentLock.gameName} (Vol \${currentConfig.volumePercent}%)...\`,
+        [
+          { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
+          { actionLabel: "Pause", onAction: () => triggerManualPause() },
+        ]
       );
       return;
     }
@@ -3025,8 +4298,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    const activeRules = getStreamerRulesForGame(currentLock.gameName, currentLock.categorySlug);
+    const isBlockedChannel = activeRules.blocked.includes(String(channel || "").toLowerCase());
+    const isPreferredChannel = activeRules.preferred.includes(String(channel || "").toLowerCase());
+
     let reason = "";
-    if (!isLive) {
+    if (isBlockedChannel) {
+      reason = \`\${channel} is on your blocklist for \${currentLock.gameName}. Switching to another live stream.\`;
+    } else if (!isLive) {
       reason = \`\${channel} went offline. Searching for another \${currentLock.gameName} stream.\`;
     } else if (!gameMatches && detectedGame) {
       reason = \`\${channel} switched or raided into \${detectedGame}. Returning to \${currentLock.gameName}.\`;
@@ -3034,9 +4313,138 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       reason = \`\${channel} no longer shows a DropsEnabled tag. Finding another live stream.\`;
     }
 
-    if (isLive && gameMatches && hasDropsTag) {
+    if (!isBlockedChannel && isLive && gameMatches && hasDropsTag) {
       failStreak = 0;
+      const stallState = checkPlayerErrorOrStall(channel);
+      if (stallState.stalled) {
+        safeSendMessage({
+          type: "DROPGUARD_STREAM_STATUS",
+          channel,
+          detectedGame,
+          isLive: false,
+          gameMatches: true,
+          hasDropsTag: true,
+          stalled: true,
+          reason: stallState.reason,
+        });
+        return;
+      }
+      if (stallState.recovering) {
+        renderStatusBanner(\`DropGuard · \${stallState.reason}\`);
+        return;
+      }
+
+      // Check Twitch Affiliate/Partner status directly from the hydrated channel page DOM (zero extra requests)
+      let affRoleBadge = "";
+      let verifiedAffiliateOrPartner = undefined;
+      if (msSinceEnter >= 16000 && detectedGame) {
+        const subHeaderRoot =
+          document.querySelector('[data-target="channel-header-right"]') ||
+          document.querySelector('.channel-info-content') ||
+          document.querySelector('.channel-root__info') ||
+          document.querySelector('main');
+        const hasVerifiedPartner = Boolean(
+          subHeaderRoot?.querySelector(
+            '[aria-label*="Verified" i], [aria-label*="Verifierad" i], [aria-label*="Verifiziert" i], [aria-label*="Vérifié" i], [aria-label*="Verificado" i], [aria-label*="Verificato" i]'
+          )
+        );
+        const hasSubButton = Boolean(
+          document.querySelector(
+            'button[data-a-target="subscribe-button"], button[data-a-target="gift-sub-button"], [data-a-target="subscribe-button"]'
+          ) ||
+            Array.from(subHeaderRoot?.querySelectorAll('button') || []).some((btn) => {
+              const lbl = (btn.getAttribute("aria-label") || btn.textContent || "").trim();
+              return /^(?:subscribe|resubscribe|gift a sub|prenumerera|ge bort en prenumeration|abonnieren|abo verschenken|s['’]abonner|suscribirse|iscriviti|inscrever-se|aboneer|subskrybuj|abone ol)\\b/i.test(
+                lbl
+              );
+            })
+        );
+        const hasChannelPoints = Boolean(
+          document.querySelector(
+            '[data-test-selector="community-points-summary"], [data-test-selector="copo-balance-string"], [aria-label*="Channel Points" i]'
+          )
+        );
+        const hasBitsButton = Boolean(
+          document.querySelector(
+            'button[data-a-target="bits-button"], [data-a-target="bits-button"], [aria-label*="Get Bits" i], [aria-label*="Cheer" i]'
+          )
+        );
+
+        const isAffOrPartner = hasVerifiedPartner || hasSubButton || hasChannelPoints || hasBitsButton;
+        verifiedAffiliateOrPartner = isAffOrPartner;
+        detectedAffiliateRole = hasVerifiedPartner
+          ? "partner"
+          : isAffOrPartner
+            ? "affiliate"
+            : "non_affiliate";
+
+        if (
+          currentConfig.affiliatesOnlyLowestViewers !== false &&
+          !isPreferredChannel &&
+          !isAffOrPartner &&
+          !currentLock?.nonAffiliateFallback
+        ) {
+          safeSendMessage(
+            {
+              type: "DROPGUARD_NOT_AFFILIATE",
+              channel,
+            },
+            (res) => {
+              if (!res) return;
+              if (res.action === "FALLBACK_KEEP") {
+                nonAffiliateWaitingForCooldown = false;
+                if (currentLock) currentLock.nonAffiliateFallback = true;
+              } else if (res.action === "COOLDOWN") {
+                nonAffiliateWaitingForCooldown = true;
+              } else {
+                nonAffiliateWaitingForCooldown = false;
+              }
+            }
+          );
+          renderStatusBanner(
+            nonAffiliateWaitingForCooldown
+              ? \`DropGuard · \${channel} is non-affiliated — waiting for cooldown to find an Affiliate/Partner\`
+              : \`DropGuard · \${channel} is non-affiliated — searching for an Affiliate/Partner with lowest viewers...\`,
+            [
+              { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
+              { actionLabel: "Pause", onAction: () => triggerManualPause() },
+            ]
+          );
+          return;
+        }
+
+        if (isAffOrPartner) {
+          nonAffiliateWaitingForCooldown = false;
+          affRoleBadge = hasVerifiedPartner ? " · Partner" : " · Affiliate";
+        } else if (currentConfig.affiliatesOnlyLowestViewers !== false && currentLock?.nonAffiliateFallback) {
+          affRoleBadge = " · Non-affiliate (fallback)";
+        }
+      }
+
       ensureLowestVideoQuality(channel);
+      if (
+        qualityWaitingFor160pCooldown &&
+        qualityCheckedForChannel === channel &&
+        qualityHas160p === false &&
+        currentConfig.prefer160pFewestViewers !== false &&
+        !currentLock?.no160pFallback
+      ) {
+        safeSendMessage(
+          {
+            type: "DROPGUARD_NO_160P",
+            channel,
+            lowestHeight: qualityLowestHeight,
+          },
+          (res) => {
+            if (!res) return;
+            if (res.action === "FALLBACK_KEEP") {
+              qualityWaitingFor160pCooldown = false;
+              if (currentLock) currentLock.no160pFallback = true;
+            }
+          }
+        );
+      }
+
       const activeVideo = document.querySelector("video");
       const currentPct = activeVideo
         ? Math.round(activeVideo.volume * 100)
@@ -3044,12 +4452,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const audioSummary = currentConfig.muteTabOnly
         ? \`Tab muted · Player \${currentPct}%\`
         : \`Vol \${currentPct}%\`;
-      const qualitySummary = currentConfig.keepStreamQualityLowest ? " · 160p" : "";
+      let qualitySummary = currentConfig.keepStreamQualityLowest ? " · 160p" : "";
+      if (qualityCheckedForChannel === channel && qualityHas160p === true) {
+        qualitySummary = " · 160p";
+      } else if (qualityCheckedForChannel === channel && qualityHas160p === false && qualityLowestHeight > 0) {
+        qualitySummary = currentLock?.no160pFallback
+          ? \` · \${qualityLowestHeight}p (no 160p found)\`
+          : qualityWaitingFor160pCooldown
+            ? \` · \${qualityLowestHeight}p (searching 160p soon)\`
+            : \` · \${qualityLowestHeight}p (no 160p)\`;
+      }
+      const preferredBadge = isPreferredChannel ? " · ★ Preferred" : "";
       renderStatusBanner(
-        \`DropGuard · Locked to \${currentLock.gameName} · \${label || "DropsEnabled"} · \${audioSummary}\${qualitySummary}\${currentLock.manualUnpaused ? " · Manual play" : ""}\`,
-        currentLock.manualUnpaused
-          ? { actionLabel: "Pause", onAction: () => triggerManualPause() }
-          : undefined
+        \`DropGuard · Locked to \${currentLock.gameName} · \${label || "DropsEnabled"} · \${audioSummary}\${qualitySummary}\${affRoleBadge}\${preferredBadge}\${currentLock.manualUnpaused ? " · Manual play" : ""}\`,
+        [
+          { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
+          { actionLabel: "Pause", onAction: () => triggerManualPause() },
+        ]
       );
       safeSendMessage({
         type: "DROPGUARD_STREAM_STATUS",
@@ -3058,6 +4477,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         isLive: true,
         gameMatches: true,
         hasDropsTag: true,
+        has160p: qualityCheckedForChannel === channel ? qualityHas160p : undefined,
+        lowestHeight: qualityCheckedForChannel === channel ? qualityLowestHeight : undefined,
+        isAffiliateOrPartner: verifiedAffiliateOrPartner,
         reason: "",
       });
       return;
@@ -3150,7 +4572,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       lastPickAttemptAt = 0;
       failStreak = 0;
       qualityAppliedForChannel = "";
+      qualityCheckedForChannel = "";
+      qualityHas160p = null;
+      qualityLowestHeight = 0;
+      qualityCheckAttempts = 0;
+      qualityWaitingFor160pCooldown = false;
       qualityApplying = false;
+      nonAffiliateWaitingForCooldown = false;
+      detectedAffiliateRole = "";
+      resetStallTracking("");
       disconnectChatObserver();
       syncLockedTabFavicon();
       if (isDirectoryCategoryPage()) {
@@ -3169,7 +4599,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       bootstrap();
     } else if (message.type === "DROPGUARD_SET_PAUSED") {
       currentLock = message.lock || currentLock;
-      if (currentLock) currentLock.status = message.paused ? "paused_complete" : "watching";
+      if (currentLock) {
+        currentLock.status = message.paused ? "paused_complete" : "watching";
+        if (typeof message.lock?.manualPaused === "boolean") {
+          currentLock.manualPaused = message.lock.manualPaused;
+        } else if (!message.paused) {
+          currentLock.manualPaused = false;
+        }
+      }
       if (message.paused) {
         dgAutoPauseGuardUntil = Date.now() + 2000;
         disconnectDirectoryObserver();
@@ -3500,14 +4937,27 @@ async function render() {
       meta.className = "row-meta";
       meta.textContent =
         lock.status === "paused_complete"
-          ? "Paused · hourly checkup"
+          ? lock.manualPaused
+            ? "Paused (manual) · waiting for Resume"
+            : "Paused · hourly checkup"
           : \`\${lock.channel || "Scanning"} · vol \${lock.volumePercent || 1}%\`;
 
       info.appendChild(title);
       info.appendChild(meta);
 
       const actions = document.createElement("div");
-      actions.style.cssText = "display:flex;gap:10px;align-items:center;";
+      actions.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end;";
+
+      const skipBtn = document.createElement("button");
+      skipBtn.className = "ghost-btn";
+      skipBtn.textContent = "Skip";
+      skipBtn.title = "Skip this stream and pick the next live DropsEnabled channel";
+      skipBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage(
+          { type: "DROPGUARD_SKIP_STREAM", tabId: lock.tabId, channel: lock.channel || "" },
+          render
+        );
+      });
 
       const pauseToggleBtn = document.createElement("button");
       pauseToggleBtn.className = "ghost-btn";
@@ -3540,6 +4990,7 @@ async function render() {
         );
       });
 
+      actions.appendChild(skipBtn);
       actions.appendChild(pauseToggleBtn);
       actions.appendChild(unlockBtn);
       row.appendChild(info);
@@ -3626,32 +5077,88 @@ render();
       <input id="volume" type="number" min="1" max="100" />
     </div>
     <div class="field">
-      <label class="label" for="refresh">Keep-alive refresh interval (minutes)</label>
-      <input id="refresh" type="number" min="5" max="120" />
+      <label class="label" for="refresh">Keep-alive refresh interval (minutes · locked min 20, can only raise)</label>
+      <input id="refresh" type="number" min="20" max="120" />
     </div>
     <div class="field">
-      <label class="label" for="checkup">Paused tab drop checkup interval (minutes)</label>
-      <input id="checkup" type="number" min="15" max="360" />
+      <label class="label" for="checkup">Paused tab drop checkup interval (minutes · locked min 60, can only raise)</label>
+      <input id="checkup" type="number" min="60" max="360" />
     </div>
     <div class="field">
       <label class="label" for="tags">Extra localized DropsEnabled tags (comma-separated)</label>
       <textarea id="tags"></textarea>
     </div>
     <div class="field">
+      <label class="label" for="dropTagLang">Preferred Drop-tag language</label>
+      <select id="dropTagLang" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #232b3a;background:#0b0e14;color:#f1f5f9;font-size:13px;">
+      ${dropTagOptionsHtml}
+      <option value="__custom__">Custom tag</option>
+      </select>
+    </div>
+    <div class="field">
       <label class="label" for="priorityTags">Priority tag order (picked first, comma-separated)</label>
-      <input id="priorityTags" type="text" placeholder="DropsAktiverat, DropsEnabled" />
+      <input id="priorityTags" type="text" placeholder="DropsEnabled" />
     </div>
     <label class="check"><input id="muteTabOnly" type="checkbox" /> Mute Chrome tab instead of the Twitch player</label>
     <label class="check"><input id="preventTabSleep" type="checkbox" /> Prevent Chrome from sleeping active stream tabs</label>
     <label class="check"><input id="keepLowestQuality" type="checkbox" /> Prefer 160p resolution to save bandwidth</label>
+    <label class="check"><input id="prefer160pFewest" type="checkbox" /> Prioritize 160p with fewest viewers (skip small streams lacking 160p)</label>
+    <label class="check"><input id="affiliatesOnlyLowest" type="checkbox" /> Affiliates &amp; Partners only with lowest viewers (skips non-affiliated channels)</label>
     <label class="check"><input id="autoClaim" type="checkbox" /> Automatically claim completed drops</label>
     <label class="check"><input id="autoClaimPoints" type="checkbox" /> Auto-claim Channel Points bonus chests</label>
     <label class="check"><input id="notify" type="checkbox" /> Show Chrome desktop notifications</label>
     <label class="check"><input id="pauseComplete" type="checkbox" /> Pause stream when all claimable drops are collected</label>
     <label class="check"><input id="notifyOnce" type="checkbox" /> Notify only once for unlinked-game drops</label>
+    <label class="check"><input id="skipPaidSub" type="checkbox" /> Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</label>
+    <label class="check"><input id="smartStall" type="checkbox" /> Smart stall detection (recover frozen video or error overlays)</label>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
+      <label class="check"><input id="expirationAlerts" type="checkbox" /> Alert once when open drops are ending soon</label>
+      <label class="check"><input id="prioritizeExpiring" type="checkbox" /> Prioritize expiring campaigns in the rotation queue</label>
+      <div class="field" style="margin-top:10px;">
+        <label class="label" for="expirationHours">Ending soon threshold</label>
+        <select id="expirationHours" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #232b3a;background:#0b0e14;color:#f1f5f9;font-size:13px;">
+          <option value="6">Under 6 hours left</option>
+          <option value="12">Under 12 hours left</option>
+          <option value="24">Under 24 hours left</option>
+          <option value="48">Under 48 hours left</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
+      <label class="check"><input id="quietHoursEnabled" type="checkbox" /> Enable Quiet Hours / Sleep Schedule (local time)</label>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px;">
+        <div class="field" style="margin-bottom:0;">
+          <label class="label" for="quietHoursStart">Start</label>
+          <input id="quietHoursStart" type="time" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #232b3a;background:#0b0e14;color:#f1f5f9;font-size:13px;" />
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label class="label" for="quietHoursEnd">End</label>
+          <input id="quietHoursEnd" type="time" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #232b3a;background:#0b0e14;color:#f1f5f9;font-size:13px;" />
+        </div>
+      </div>
+      <div class="field" style="margin-top:10px;">
+        <label class="label" for="quietHoursMode">During Quiet Hours</label>
+        <select id="quietHoursMode" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #232b3a;background:#0b0e14;color:#f1f5f9;font-size:13px;">
+          <option value="silence_only">Silence notifications only (keep farming)</option>
+          <option value="park_tabs">Park locked tabs to sleep &amp; silence notifications</option>
+        </select>
+      </div>
+    </div>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
+      <label class="check"><input id="rotationEnabled" type="checkbox" /> Enable automatic game rotation queue</label>
+      <div class="field" style="margin-top:10px;">
+        <label class="label" for="rotationMaxTabs">Max simultaneous active tabs (1–6)</label>
+        <input id="rotationMaxTabs" type="number" min="1" max="6" />
+      </div>
+      <div class="field">
+        <label class="label" for="rotationQueue">Game rotation queue (one game per line, top = highest priority)</label>
+        <textarea id="rotationQueue" placeholder="Rust&#10;Path of Exile 2"></textarea>
+      </div>
+    </div>
     <div style="margin-top: 16px;">
       <button id="save-btn" class="primary-btn">Save settings</button>
       <span id="saved-msg" class="saved"></span>
+      <p style="font-size:12px;color:#94a3b8;margin-top:8px;">Manually saved settings are preserved across updates (stored locally with a Chrome sync backup).</p>
     </div>
     <script src="options.js"></script>
   </body>
@@ -3661,13 +5168,35 @@ render();
   const optionsJs = `const DEFAULT_CONFIG = ${defaultConfigJson};
 
 async function load() {
-  const res = await chrome.storage.local.get("dropguard_config");
-  const cfg = { ...DEFAULT_CONFIG, ...(res.dropguard_config || {}) };
+  const res = await chrome.storage.local.get(["dropguard_config", "dropguard_user_settings"]);
+  const cfg = { ...DEFAULT_CONFIG, ...(res.dropguard_config || {}), ...(res.dropguard_user_settings || {}) };
   document.getElementById("volume").value = cfg.volumePercent;
-  document.getElementById("refresh").value = cfg.refreshIntervalMin;
-  document.getElementById("checkup").value = cfg.checkupIntervalMin;
+  document.getElementById("refresh").value = Math.max(20, Number(cfg.refreshIntervalMin) || 20);
+  document.getElementById("checkup").value = Math.max(60, Number(cfg.checkupIntervalMin) || 60);
   document.getElementById("tags").value = (cfg.customDropsTags || []).join(", ");
-  document.getElementById("priorityTags").value = (cfg.priorityDropsTags || ["DropsAktiverat", "DropsEnabled"]).join(", ");
+  const DROPS_TAG_PRESETS = ${dropTagPresetListJson};
+  const DEFAULT_TAG = "${DEFAULT_DROPS_TAG}";
+  const priorityTags = Array.isArray(cfg.priorityDropsTags) && cfg.priorityDropsTags.length > 0
+    ? cfg.priorityDropsTags
+    : [DEFAULT_TAG];
+  document.getElementById("priorityTags").value = priorityTags.join(", ");
+  const syncDropdownFromInput = () => {
+    const first = String(document.getElementById("priorityTags").value || "").split(",")[0].trim();
+    const match = DROPS_TAG_PRESETS.find((t) => t.toLowerCase() === first.toLowerCase());
+    document.getElementById("dropTagLang").value = match || "__custom__";
+  };
+  syncDropdownFromInput();
+  document.getElementById("dropTagLang").onchange = () => {
+    const selected = document.getElementById("dropTagLang").value;
+    if (selected === "__custom__") return;
+    const existing = String(document.getElementById("priorityTags").value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && s.toLowerCase() !== selected.toLowerCase() && s.toLowerCase() !== DEFAULT_TAG.toLowerCase());
+    const next = selected === DEFAULT_TAG ? [DEFAULT_TAG, ...existing] : [selected, ...existing, DEFAULT_TAG];
+    document.getElementById("priorityTags").value = next.join(", ");
+  };
+  document.getElementById("priorityTags").oninput = syncDropdownFromInput;
   document.getElementById("muteTabOnly").checked = Boolean(cfg.muteTabOnly);
   document.getElementById("preventTabSleep").checked = Boolean(cfg.preventTabSleep);
   document.getElementById("keepLowestQuality").checked = Boolean(cfg.keepStreamQualityLowest);
@@ -3676,24 +5205,57 @@ async function load() {
   document.getElementById("notify").checked = Boolean(cfg.notificationsEnabled);
   document.getElementById("pauseComplete").checked = Boolean(cfg.pauseWhenAllClaimableComplete);
   document.getElementById("notifyOnce").checked = Boolean(cfg.notifyOnceForUnlinked);
+  document.getElementById("skipPaidSub").checked = cfg.skipPaidSubCampaigns !== false;
+  document.getElementById("smartStall").checked = cfg.smartStallDetection !== false;
+  document.getElementById("prefer160pFewest").checked = cfg.prefer160pFewestViewers !== false;
+  document.getElementById("affiliatesOnlyLowest").checked = cfg.affiliatesOnlyLowestViewers !== false;
+  document.getElementById("expirationAlerts").checked = cfg.expirationAlertsEnabled !== false;
+  document.getElementById("prioritizeExpiring").checked = cfg.prioritizeExpiringCampaigns !== false;
+  document.getElementById("expirationHours").value = String(cfg.expirationAlertHours || 12);
+  document.getElementById("quietHoursEnabled").checked = Boolean(cfg.quietHoursEnabled);
+  document.getElementById("quietHoursStart").value = cfg.quietHoursStart || "23:00";
+  document.getElementById("quietHoursEnd").value = cfg.quietHoursEnd || "07:00";
+  document.getElementById("quietHoursMode").value = cfg.quietHoursMode === "park_tabs" ? "park_tabs" : "silence_only";
+  document.getElementById("rotationEnabled").checked = Boolean(cfg.rotationQueueEnabled);
+  document.getElementById("rotationMaxTabs").value = Math.max(1, Math.min(6, Number(cfg.rotationMaxOpenTabs) || 2));
+  document.getElementById("rotationQueue").value = (cfg.gameRotationQueue || []).join("\\n");
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
+  const existingRes = await chrome.storage.local.get("dropguard_config");
+  const existingCfg = existingRes.dropguard_config || {};
+  const clampedRefresh = Math.max(20, Math.min(120, Number(document.getElementById("refresh").value) || 20));
+  const clampedCheckup = Math.max(60, Math.min(360, Number(document.getElementById("checkup").value) || 60));
+  const clampedMaxTabs = Math.max(1, Math.min(6, Number(document.getElementById("rotationMaxTabs").value) || 2));
+  document.getElementById("refresh").value = clampedRefresh;
+  document.getElementById("checkup").value = clampedCheckup;
+  document.getElementById("rotationMaxTabs").value = clampedMaxTabs;
+  const parsedPriority = document
+    .getElementById("priorityTags")
+    .value.split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const parsedQueue = Array.from(
+    new Set(
+      document
+        .getElementById("rotationQueue")
+        .value.split("\\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
   const cfg = {
     ...DEFAULT_CONFIG,
+    ...existingCfg,
     volumePercent: Math.max(1, Math.min(100, Number(document.getElementById("volume").value) || 1)),
-    refreshIntervalMin: Math.max(5, Number(document.getElementById("refresh").value) || 20),
-    checkupIntervalMin: Math.max(15, Number(document.getElementById("checkup").value) || 60),
+    refreshIntervalMin: clampedRefresh,
+    checkupIntervalMin: clampedCheckup,
     customDropsTags: document
       .getElementById("tags")
       .value.split(",")
       .map((s) => s.trim())
       .filter(Boolean),
-    priorityDropsTags: document
-      .getElementById("priorityTags")
-      .value.split(",")
-      .map((s) => s.trim())
-      .filter(Boolean),
+    priorityDropsTags: parsedPriority.length > 0 ? parsedPriority : ["${DEFAULT_DROPS_TAG}"],
     muteTabOnly: document.getElementById("muteTabOnly").checked,
     preventTabSleep: document.getElementById("preventTabSleep").checked,
     keepStreamQualityLowest: document.getElementById("keepLowestQuality").checked,
@@ -3702,10 +5264,46 @@ document.getElementById("save-btn").addEventListener("click", async () => {
     notificationsEnabled: document.getElementById("notify").checked,
     pauseWhenAllClaimableComplete: document.getElementById("pauseComplete").checked,
     notifyOnceForUnlinked: document.getElementById("notifyOnce").checked,
+    skipPaidSubCampaigns: document.getElementById("skipPaidSub").checked,
+    smartStallDetection: document.getElementById("smartStall").checked,
+    prefer160pFewestViewers: document.getElementById("prefer160pFewest").checked,
+    affiliatesOnlyLowestViewers: document.getElementById("affiliatesOnlyLowest").checked,
+    expirationAlertsEnabled: document.getElementById("expirationAlerts").checked,
+    prioritizeExpiringCampaigns: document.getElementById("prioritizeExpiring").checked,
+    expirationAlertHours: Math.max(1, Math.min(72, Number(document.getElementById("expirationHours").value) || 12)),
+    quietHoursEnabled: document.getElementById("quietHoursEnabled").checked,
+    quietHoursStart: document.getElementById("quietHoursStart").value || "23:00",
+    quietHoursEnd: document.getElementById("quietHoursEnd").value || "07:00",
+    quietHoursMode: document.getElementById("quietHoursMode").value === "park_tabs" ? "park_tabs" : "silence_only",
+    rotationQueueEnabled: document.getElementById("rotationEnabled").checked,
+    rotationMaxOpenTabs: clampedMaxTabs,
+    gameRotationQueue: parsedQueue,
   };
-  await chrome.storage.local.set({ dropguard_config: cfg });
+  let savedViaBackground = false;
+  try {
+    const bgRes = await chrome.runtime.sendMessage({ type: "DROPGUARD_BRIDGE_UPDATE_CONFIG", config: cfg });
+    savedViaBackground = Boolean(bgRes?.ok);
+  } catch {
+    savedViaBackground = false;
+  }
+  if (!savedViaBackground) {
+    const ovRes = await chrome.storage.local.get("dropguard_user_settings");
+    const nextOverrides = { ...(ovRes.dropguard_user_settings || {}), ...cfg };
+    await chrome.storage.local.set({
+      dropguard_config: cfg,
+      dropguard_user_settings: nextOverrides,
+    });
+    try {
+      const payload = { config: nextOverrides, updatedAt: Date.now() };
+      if (chrome.storage?.sync && JSON.stringify(payload).length <= 7500) {
+        await chrome.storage.sync.set({ dropguard_config_backup: payload });
+      }
+    } catch {
+      // Ignore sync quota/policy errors
+    }
+  }
   const msg = document.getElementById("saved-msg");
-  msg.textContent = "Saved";
+  msg.textContent = "Saved (kept across updates)";
   setTimeout(() => {
     msg.textContent = "";
   }, 2000);
@@ -3714,19 +5312,25 @@ document.getElementById("save-btn").addEventListener("click", async () => {
 load();
 `;
 
-  const readme = `# DropGuard for Twitch (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.4.0 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
 ## Features
 - **Per-Tab Game Locking**: Run multiple Twitch tabs simultaneously, each locked to a different game.
+- **Watch-Time & Drops Summary**: Local stats inside the built-in dashboard tracking estimated hours saved, drops claimed, Channel Points bonus chests grabbed, and redirects recovered per game.
+- **Quiet Hours / Sleep Schedule**: Silence notifications overnight or park locked tabs to sleep during chosen local hours while respecting manual pauses.
+- **Persistent Settings Across Updates**: Manually changed settings are saved in \`dropguard_user_settings\` and backed up via \`chrome.storage.sync\` so they carry over across updates and reinstalls.
+- **Campaign Expiration Alerts**: Flags open drops ending soon from your scanned Twitch inventory and optionally prioritizes them in the rotation queue.
+- **Automatic Game Rotation Queue & Preferred Streamers**: Rotate queued games automatically as active games finish, pin favorite streamers per game, and block channels to skip.
+- **Affiliates & Partners Only (Lowest Viewers)**: Filters Drops searches to Twitch Affiliates and Partners sorted by lowest viewer count with 160p preference and safe fallback.
 - **Raid, Category Change & Offline Recovery**: If a streamer switches games, goes offline, or raids another channel, DropGuard returns that tab to the locked game's Drops-filtered directory and selects another live matching stream.
 - **Language-Agnostic DropsEnabled Detection**: Recognizes Twitch's canonical DropsEnabled tag ID as well as localized labels (\`DropsAktiverat\`, \`DropsAktiviert\`, \`DropsAktiveirt\`, \`DropsActivés\`, \`ドロップ有効\`, and custom entries).
-- **Auto-Claim & Desktop Notifications**: Claims finished drops from your Twitch Inventory automatically and notifies you when each drop is collected.
+- **Protected Auto-Claim & Desktop Notifications**: Claims finished drops from your Twitch Inventory automatically (Claim Lock, 30s cooldown, confirmation check, skips paid sub-only campaigns) and notifies you when each drop is collected.
 - **Unlinked Game Awareness**: Drops completed for games you have not linked to Twitch are flagged as link-required, notified once, and do not stop the tab from pausing when all claimable drops are done.
-- **Pause When Complete + Hourly Checkups**: Pauses the stream once all claimable drops are claimed, then checks every ${config.checkupIntervalMin} minutes until you close the tab. Resumes automatically if a new campaign appears.
-- **${config.refreshIntervalMin}-Minute Keep-Alive Refresh**: Refreshes active watching tabs every ${config.refreshIntervalMin} minutes while leaving paused tabs alone.
-- **${config.volumePercent}% Unmuted Volume Guard**: Enforces unmuted playback at ${config.volumePercent}% volume across player resets and page reloads.
+- **Pause When Complete + Hourly Checkups**: Parks the tab on the category page once all claimable drops are claimed, then checks every ${config.checkupIntervalMin} minutes (locked min 60m) until you close the tab.
+- **${config.refreshIntervalMin}-Minute Keep-Alive Refresh**: Refreshes active watching tabs every ${config.refreshIntervalMin} minutes (locked min 20m) while leaving paused tabs alone.
+- **${config.volumePercent}% Unmuted Volume Guard**: Starts at ${config.volumePercent}% player volume while muting the Chrome tab itself so drops keep counting.
 
 ## How to Install in Chrome
 1. Unzip this folder somewhere permanent on your computer.
@@ -3838,7 +5442,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.1.1";
+      let version = "1.4.0";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -3861,12 +5465,14 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       CLOSE_TAB: () => ({ type: "DROPGUARD_BRIDGE_CLOSE_TAB", tabId: payload?.tabId }),
       RESUME_TAB: () => ({ type: "DROPGUARD_MANUAL_RESUME", tabId: payload?.tabId }),
       PAUSE_TAB: () => ({ type: "DROPGUARD_MANUAL_PAUSE", tabId: payload?.tabId }),
+      SKIP_STREAM: () => ({ type: "DROPGUARD_SKIP_STREAM", tabId: payload?.tabId, channel: payload?.channel }),
       REFRESH_TAB: () => ({ type: "DROPGUARD_BRIDGE_REFRESH_TAB", tabId: payload?.tabId }),
       FOCUS_TAB: () => ({ type: "DROPGUARD_BRIDGE_FOCUS_TAB", tabId: payload?.tabId }),
       CHECKUP_TAB: () => ({ type: "DROPGUARD_BRIDGE_CHECKUP_TAB", tabId: payload?.tabId }),
       SCAN_INVENTORY: () => ({ type: "DROPGUARD_BRIDGE_SCAN_INVENTORY" }),
       UPDATE_CONFIG: () => ({ type: "DROPGUARD_BRIDGE_UPDATE_CONFIG", config: payload?.config || {} }),
       CLEAR_HISTORY: () => ({ type: "DROPGUARD_BRIDGE_CLEAR_HISTORY" }),
+      RUN_ROTATION: () => ({ type: "DROPGUARD_BRIDGE_RUN_ROTATION" }),
     };
 
     const builder = messageMap[action];
@@ -3911,7 +5517,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.1.1",
+    version: chrome.runtime.getManifest().version || "1.4.0",
   });
 })();
 `,
@@ -3933,7 +5539,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.1.1</span>
+          <span id="ext-version" class="brand-ver">v1.4.0</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -4035,6 +5641,46 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
             </div>
 
             <div class="block">
+              <h3 class="subhead">Watch-Time &amp; Drops Summary</h3>
+              <div class="stats-grid" style="margin-bottom:12px;">
+                <div class="stat-cell">
+                  <div class="stat-label">Est. hours saved</div>
+                  <div id="sum-hours" class="stat-value">0m</div>
+                  <div class="stat-sub">Active Drops time</div>
+                </div>
+                <div class="stat-cell">
+                  <div class="stat-label">Drops claimed</div>
+                  <div id="sum-drops" class="stat-value green">0</div>
+                  <div class="stat-sub">Total collected</div>
+                </div>
+                <div class="stat-cell">
+                  <div class="stat-label">Channel Points</div>
+                  <div id="sum-points" class="stat-value">0</div>
+                  <div class="stat-sub">Bonus chests grabbed</div>
+                </div>
+                <div class="stat-cell">
+                  <div class="stat-label">Redirects recovered</div>
+                  <div id="sum-redirects" class="stat-value amber">0</div>
+                  <div class="stat-sub">Raids &amp; offline streams</div>
+                </div>
+              </div>
+              <div id="stats-games-wrap" class="panel table-wrap hidden">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>Game</th>
+                      <th class="right">Watch time</th>
+                      <th class="right">Drops</th>
+                      <th class="right">Points</th>
+                      <th class="right">Redirects</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stats-games-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="block">
               <h3 class="subhead">Detected game campaigns</h3>
               <div class="panel table-wrap">
                 <table class="table">
@@ -4045,12 +5691,19 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
                       <th class="right">Ready</th>
                       <th class="right">Link required</th>
                       <th class="right">Claimed</th>
+                      <th class="right">Sub-only skipped</th>
+                      <th class="right">Ends</th>
                       <th class="right">Action</th>
                     </tr>
                   </thead>
                   <tbody id="campaigns-tbody"></tbody>
                 </table>
               </div>
+            </div>
+
+            <div id="expiring-soon-block" class="block hidden">
+              <h3 id="expiring-soon-title" class="subhead">Ending soon</h3>
+              <div id="expiring-soon-list" class="panel amber-border divide-y"></div>
             </div>
 
             <div id="link-required-block" class="block hidden">
@@ -4094,7 +5747,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
             <div class="section-bar">
               <div>
                 <h2 class="section-title">Extension settings</h2>
-                <p class="section-desc">Changes save straight to Chrome and apply immediately to all locked and unlocked Twitch tabs.</p>
+                <p class="section-desc">Changes save straight to Chrome, stay preserved across updates (with sync backup), and apply immediately to Twitch tabs.</p>
               </div>
               <button type="button" id="save-settings-btn" class="btn btn-primary">Save settings</button>
             </div>
@@ -4108,26 +5761,35 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
               <div class="field">
                 <label for="cfg-refresh">Keep-alive refresh (minutes)</label>
-                <input id="cfg-refresh" type="number" min="1" max="120" class="input mono" />
-                <span class="hint">Refreshes active watching tabs periodically.</span>
+                <input id="cfg-refresh" type="number" min="20" max="120" class="input mono" />
+                <span class="hint">Locked min 20m — can only raise to avoid extra requests.</span>
               </div>
 
               <div class="field">
                 <label for="cfg-checkup">Completed game checkup (minutes)</label>
-                <input id="cfg-checkup" type="number" min="5" max="240" class="input mono" />
-                <span class="hint">How often paused games check for new drops.</span>
+                <input id="cfg-checkup" type="number" min="60" max="360" class="input mono" />
+                <span class="hint">Locked min 60m — can only raise to avoid extra requests.</span>
               </div>
 
               <div class="field">
                 <label for="cfg-sweep">Inventory claim sweep (minutes)</label>
-                <input id="cfg-sweep" type="number" min="1" max="30" class="input mono" />
-                <span class="hint">Background check interval for finished drops.</span>
+                <input id="cfg-sweep" type="number" min="5" max="60" class="input mono" />
+                <span class="hint">Locked min 5m — can only raise to avoid extra requests.</span>
+              </div>
+
+              <div class="field span-2">
+                <label for="cfg-drop-tag-lang">Preferred Drop-tag language</label>
+                <select id="cfg-drop-tag-lang" class="input">
+                  ${dropTagOptionsHtml}
+                  <option value="__custom__">Custom tag</option>
+                </select>
+                <span class="hint">Defaults to DropsEnabled. Choosing another language puts it first with DropsEnabled as fallback.</span>
               </div>
 
               <div class="field span-2">
                 <label for="cfg-priority">Priority Drops tags (comma-separated)</label>
                 <input id="cfg-priority" type="text" class="input mono" />
-                <span class="hint">Streams matching earlier tags are picked first.</span>
+                <span class="hint">Streams matching earlier tags are preferred when viewer counts tie.</span>
               </div>
 
               <div class="field span-2">
@@ -4148,12 +5810,100 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
                 <label class="check"><input id="cfg-mentions" type="checkbox" /> <span>Browser alert when someone @tags me in Twitch chat</span></label>
                 <label class="check"><input id="cfg-mutetab" type="checkbox" /> <span>Mute Chrome tab only (keep Twitch player unmuted)</span></label>
                 <label class="check"><input id="cfg-160p" type="checkbox" /> <span>Prefer 160p video quality to save bandwidth</span></label>
+                <label class="check"><input id="cfg-160p-fewest" type="checkbox" /> <span>Prioritize 160p with fewest viewers (skip small streams lacking 160p)</span></label>
+                <label class="check"><input id="cfg-affiliates-lowest" type="checkbox" /> <span>Affiliates &amp; Partners only with lowest viewers (skips non-affiliated channels)</span></label>
                 <label class="check"><input id="cfg-nosleep" type="checkbox" /> <span>Prevent Chrome from putting active stream tabs to sleep</span></label>
                 <label class="check"><input id="cfg-pause" type="checkbox" /> <span>Auto-pause locked streams when all claimable drops are claimed</span></label>
                 <label class="check"><input id="cfg-notify" type="checkbox" /> <span>Show desktop notifications</span></label>
                 <label class="check"><input id="cfg-notify-once" type="checkbox" /> <span>Notify only once per unlinked game reward</span></label>
+                <label class="check"><input id="cfg-skip-paid-sub" type="checkbox" /> <span>Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</span></label>
+                <label class="check"><input id="cfg-smart-stall" type="checkbox" /> <span>Smart stall detection (recover frozen video or error overlays)</span></label>
               </div>
             </form>
+
+            <div class="block panel" style="padding:20px;margin-top:16px;">
+              <h3 class="subhead" style="margin-bottom:4px;">Campaign Expiration Alerts</h3>
+              <p class="section-desc" style="margin-bottom:12px;">Reads campaign end times from your already-scanned Twitch inventory (zero extra requests) and flags drops ending soon.</p>
+              <div class="settings-grid" style="padding:0;">
+                <div class="checks span-2">
+                  <label class="check"><input id="cfg-expiration-enabled" type="checkbox" /> <span>Notify once when open drops are ending soon</span></label>
+                  <label class="check"><input id="cfg-prioritize-expiring" type="checkbox" /> <span>Prioritize expiring campaigns in the rotation queue</span></label>
+                </div>
+                <div class="field span-2">
+                  <label for="cfg-expiration-hours">Ending soon threshold</label>
+                  <select id="cfg-expiration-hours" class="input">
+                    <option value="6">Under 6 hours left</option>
+                    <option value="12">Under 12 hours left</option>
+                    <option value="24">Under 24 hours left</option>
+                    <option value="48">Under 48 hours left</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="block panel" style="padding:20px;margin-top:16px;">
+              <h3 class="subhead" style="margin-bottom:4px;">Quiet Hours / Sleep Schedule</h3>
+              <p class="section-desc" style="margin-bottom:12px;">Silence notifications overnight or automatically park locked tabs during chosen local hours (zero extra requests).</p>
+              <div class="settings-grid" style="padding:0;">
+                <div class="checks span-2">
+                  <label class="check"><input id="cfg-quiet-enabled" type="checkbox" /> <span>Enable Quiet Hours schedule</span></label>
+                </div>
+                <div class="field">
+                  <label for="cfg-quiet-start">Start time (local)</label>
+                  <input id="cfg-quiet-start" type="time" class="input mono" />
+                </div>
+                <div class="field">
+                  <label for="cfg-quiet-end">End time (local)</label>
+                  <input id="cfg-quiet-end" type="time" class="input mono" />
+                </div>
+                <div class="field span-2">
+                  <label for="cfg-quiet-mode">Behavior during Quiet Hours</label>
+                  <select id="cfg-quiet-mode" class="input">
+                    <option value="silence_only">Silence notifications only (keep farming)</option>
+                    <option value="park_tabs">Park locked tabs to sleep &amp; silence notifications</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="block panel" style="padding:20px;margin-top:16px;">
+              <div class="section-bar compact">
+                <div>
+                  <h3 class="subhead no-mb">Automatic Game Rotation Queue</h3>
+                  <p class="section-desc">When an active game finishes and parks, DropGuard opens or resumes the next queued game automatically (respects manual pauses and 60s launch cooldown).</p>
+                </div>
+                <button type="button" id="run-rotation-btn" class="btn btn-sm">Check queue now</button>
+              </div>
+              <div class="settings-grid" style="padding:0;">
+                <div class="checks span-2">
+                  <label class="check"><input id="cfg-rotation-enabled" type="checkbox" /> <span>Enable automatic game rotation queue</span></label>
+                </div>
+                <div class="field">
+                  <label for="cfg-rotation-max">Max simultaneous active tabs</label>
+                  <input id="cfg-rotation-max" type="number" min="1" max="6" class="input mono" />
+                  <span class="hint">1 to 6 active watching tabs.</span>
+                </div>
+                <div class="field">
+                  <label for="cfg-rotation-queue">Queue order (one game per line)</label>
+                  <textarea id="cfg-rotation-queue" rows="3" class="input mono" placeholder="Rust&#10;Path of Exile 2"></textarea>
+                  <span class="hint">Top line has highest priority.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="block panel" style="padding:20px;margin-top:16px;">
+              <h3 class="subhead" style="margin-bottom:4px;">Preferred Streamers &amp; Blocklist (Per Game)</h3>
+              <p class="section-desc" style="margin-bottom:12px;">Pin favorite channels to try first when live with Drops, and block channels to always skip.</p>
+              <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px;">
+                <input id="rule-game" type="text" class="input" placeholder="Game name (e.g. Rust)" />
+                <input id="rule-preferred" type="text" class="input mono" placeholder="Preferred (comma-separated)" />
+                <input id="rule-blocked" type="text" class="input mono" placeholder="Blocked (comma-separated)" />
+              </div>
+              <div style="display:flex;justify-content:flex-end;margin-bottom:12px;">
+                <button type="button" id="save-rule-btn" class="btn btn-sm">Save game rule</button>
+              </div>
+              <div id="streamer-rules-list" class="divide-y"></div>
+            </div>
           </section>
         </main>
       </div>
@@ -4570,10 +6320,15 @@ html, body {
   function populateSettings(cfg) {
     if (!cfg || settingsDirty) return;
     document.getElementById("cfg-volume").value = cfg.volumePercent ?? 1;
-    document.getElementById("cfg-refresh").value = cfg.refreshIntervalMin ?? 20;
-    document.getElementById("cfg-checkup").value = cfg.checkupIntervalMin ?? 60;
-    document.getElementById("cfg-sweep").value = cfg.claimSweepIntervalMin ?? 1;
-    document.getElementById("cfg-priority").value = (cfg.priorityDropsTags || ["DropsAktiverat", "DropsEnabled"]).join(", ");
+    document.getElementById("cfg-refresh").value = Math.max(20, Number(cfg.refreshIntervalMin) || 20);
+    document.getElementById("cfg-checkup").value = Math.max(60, Number(cfg.checkupIntervalMin) || 60);
+    document.getElementById("cfg-sweep").value = Math.max(5, Number(cfg.claimSweepIntervalMin) || 5);
+    const priorityTags =
+      Array.isArray(cfg.priorityDropsTags) && cfg.priorityDropsTags.length > 0
+        ? cfg.priorityDropsTags
+        : ["${DEFAULT_DROPS_TAG}"];
+    document.getElementById("cfg-priority").value = priorityTags.join(", ");
+    syncDashDropTagSelect();
     document.getElementById("cfg-custom").value = (cfg.customDropsTags || []).join(", ");
     document.getElementById("cfg-username").value = cfg.twitchUsernameOverride || "";
     const detected = snapshot?.detectedUsername || "";
@@ -4586,10 +6341,104 @@ html, body {
     document.getElementById("cfg-mentions").checked = cfg.chatMentionAlertsEnabled !== false;
     document.getElementById("cfg-mutetab").checked = Boolean(cfg.muteTabOnly);
     document.getElementById("cfg-160p").checked = Boolean(cfg.keepStreamQualityLowest);
+    document.getElementById("cfg-160p-fewest").checked = cfg.prefer160pFewestViewers !== false;
+    document.getElementById("cfg-affiliates-lowest").checked = cfg.affiliatesOnlyLowestViewers !== false;
     document.getElementById("cfg-nosleep").checked = Boolean(cfg.preventTabSleep);
     document.getElementById("cfg-pause").checked = Boolean(cfg.pauseWhenAllClaimableComplete);
     document.getElementById("cfg-notify").checked = Boolean(cfg.notificationsEnabled);
     document.getElementById("cfg-notify-once").checked = Boolean(cfg.notifyOnceForUnlinked);
+    document.getElementById("cfg-skip-paid-sub").checked = cfg.skipPaidSubCampaigns !== false;
+    document.getElementById("cfg-smart-stall").checked = cfg.smartStallDetection !== false;
+    document.getElementById("cfg-expiration-enabled").checked = cfg.expirationAlertsEnabled !== false;
+    document.getElementById("cfg-prioritize-expiring").checked = cfg.prioritizeExpiringCampaigns !== false;
+    document.getElementById("cfg-expiration-hours").value = String(cfg.expirationAlertHours || 12);
+    document.getElementById("cfg-quiet-enabled").checked = Boolean(cfg.quietHoursEnabled);
+    document.getElementById("cfg-quiet-start").value = cfg.quietHoursStart || "23:00";
+    document.getElementById("cfg-quiet-end").value = cfg.quietHoursEnd || "07:00";
+    document.getElementById("cfg-quiet-mode").value = cfg.quietHoursMode === "park_tabs" ? "park_tabs" : "silence_only";
+    document.getElementById("cfg-rotation-enabled").checked = Boolean(cfg.rotationQueueEnabled);
+    document.getElementById("cfg-rotation-max").value = Math.max(1, Math.min(6, Number(cfg.rotationMaxOpenTabs) || 2));
+    document.getElementById("cfg-rotation-queue").value = (cfg.gameRotationQueue || []).join("\\n");
+    draftStreamerRules = JSON.parse(JSON.stringify(cfg.gameStreamerRules || {}));
+    renderStreamerRules();
+  }
+
+  let draftStreamerRules = {};
+
+  function parseChannelList(raw) {
+    return Array.from(
+      new Set(
+        String(raw || "")
+          .split(",")
+          .map((s) =>
+            s
+              .trim()
+              .replace(/^https?:\\/\\/(?:www\\.)?twitch\\.tv\\//i, "")
+              .replace(/[/?#].*$/, "")
+              .replace(/^@+/, "")
+              .toLowerCase()
+          )
+          .filter(Boolean)
+      )
+    );
+  }
+
+  function renderStreamerRules() {
+    const list = document.getElementById("streamer-rules-list");
+    if (!list) return;
+    list.innerHTML = "";
+    const entries = Object.entries(draftStreamerRules || {});
+    if (entries.length === 0) {
+      list.innerHTML = '<div class="empty">No per-game streamer rules configured yet.</div>';
+      return;
+    }
+    entries.forEach(([gameKey, rule]) => {
+      const row = document.createElement("div");
+      row.className = "row-item";
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "row-title";
+      title.textContent = gameKey;
+      left.appendChild(title);
+      if (rule?.preferred?.length) {
+        const p = document.createElement("div");
+        p.className = "row-sub mono";
+        p.textContent = "★ " + rule.preferred.join(", ");
+        left.appendChild(p);
+      }
+      if (rule?.blocked?.length) {
+        const b = document.createElement("div");
+        b.className = "row-sub mono";
+        b.style.color = "#fca5a5";
+        b.textContent = "Skip: " + rule.blocked.join(", ");
+        left.appendChild(b);
+      }
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-sm";
+      editBtn.textContent = "Edit";
+      editBtn.onclick = () => {
+        document.getElementById("rule-game").value = gameKey;
+        document.getElementById("rule-preferred").value = (rule?.preferred || []).join(", ");
+        document.getElementById("rule-blocked").value = (rule?.blocked || []).join(", ");
+      };
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-sm btn-danger";
+      delBtn.textContent = "Remove";
+      delBtn.onclick = () => {
+        delete draftStreamerRules[gameKey];
+        settingsDirty = true;
+        renderStreamerRules();
+      };
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(left);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
   }
 
   function renderTabsView() {
@@ -4618,13 +6467,20 @@ html, body {
     } else {
       locked.forEach((tab) => {
         const isPaused = tab.status === "paused_complete";
+        const isManualPaused = isPaused && Boolean(tab.manualPaused);
         const openInfo = openTabs.find((o) => o.tabId === tab.tabId);
         const card = el("article", "tab-card");
 
         const head = el("div", "tab-head");
         const info = el("div");
         const meta = el("div", "tab-meta");
-        meta.appendChild(el("span", isPaused ? "amber" : "green", isPaused ? "Paused" : tab.manualUnpaused ? "Manual play" : "Watching"));
+        meta.appendChild(
+          el(
+            "span",
+            isPaused ? "amber" : "green",
+            isManualPaused ? "Paused (manual)" : isPaused ? "Paused" : tab.manualUnpaused ? "Manual play" : "Watching"
+          )
+        );
         meta.appendChild(el("span", "", "·"));
         meta.appendChild(el("span", "mono", "Tab " + tab.tabId));
         if (openInfo?.muted) {
@@ -4641,16 +6497,24 @@ html, body {
         head.appendChild(info);
 
         const topBtns = el("div", "row-actions");
+        const skipBtn = el("button", "btn sm btn-secondary", "Skip stream");
+        skipBtn.type = "button";
+        skipBtn.addEventListener("click", async () => {
+          await send({ type: "DROPGUARD_SKIP_STREAM", tabId: tab.tabId, channel: tab.channel || "" });
+          await refreshSnapshot();
+          showToast("Skipping to next live " + tab.gameName + " stream");
+        });
         const toggleBtn = el("button", isPaused ? "btn sm btn-primary" : "btn sm btn-secondary", isPaused ? "Resume" : "Pause");
         toggleBtn.type = "button";
         toggleBtn.addEventListener("click", async () => {
           await send({ type: isPaused ? "DROPGUARD_MANUAL_RESUME" : "DROPGUARD_MANUAL_PAUSE", tabId: tab.tabId });
           await refreshSnapshot();
-          showToast(isPaused ? "Resumed " + tab.gameName : "Paused " + tab.gameName);
+          showToast(isPaused ? "Resumed " + tab.gameName : "Paused " + tab.gameName + " (manual)");
         });
         const focusBtn = el("button", "btn sm btn-secondary", "Focus");
         focusBtn.type = "button";
         focusBtn.addEventListener("click", () => send({ type: "DROPGUARD_BRIDGE_FOCUS_TAB", tabId: tab.tabId }));
+        topBtns.appendChild(skipBtn);
         topBtns.appendChild(toggleBtn);
         topBtns.appendChild(focusBtn);
         head.appendChild(topBtns);
@@ -4757,8 +6621,57 @@ html, body {
     }
   }
 
+  function formatDashTimeLeft(expiresAt, fallback) {
+    if (!expiresAt || !Number.isFinite(Number(expiresAt))) return fallback || "—";
+    const msLeft = Number(expiresAt) - Date.now();
+    if (msLeft <= 0) return "Ended";
+    const minsLeft = Math.round(msLeft / 60000);
+    if (minsLeft < 60) return Math.max(1, minsLeft) + "m left";
+    const hrsLeft = Math.floor(minsLeft / 60);
+    if (hrsLeft < 48) {
+      const remMins = minsLeft % 60;
+      return hrsLeft < 12 && remMins > 0 ? hrsLeft + "h " + remMins + "m" : hrsLeft + "h left";
+    }
+    const daysLeft = Math.floor(hrsLeft / 24);
+    const remHrs = hrsLeft % 24;
+    return remHrs > 0 ? daysLeft + "d " + remHrs + "h" : daysLeft + "d left";
+  }
+
+  function formatWatchMins(minutes) {
+    const m = Math.max(0, Number(minutes) || 0);
+    if (m < 1) return "0m";
+    if (m < 60) return Math.round(m) + "m";
+    const hrs = m / 60;
+    return hrs >= 10 ? Math.round(hrs) + "h" : hrs.toFixed(1) + "h";
+  }
+
   function renderDropsView() {
-    const inv = snapshot.inventory || { scannedAt: 0, byGame: [], linkRequired: [] };
+    const inv = snapshot.inventory || { scannedAt: 0, byGame: [], linkRequired: [], expiringSoon: [] };
+    const cfg = snapshot.config || {};
+    const stats = snapshot.stats || { dropsClaimed: 0, channelPointsClaimed: 0, redirectsRecovered: 0, totalWatchMinutes: 0, byGame: {} };
+    document.getElementById("sum-hours").textContent = formatWatchMins(stats.totalWatchMinutes);
+    document.getElementById("sum-drops").textContent = String(stats.dropsClaimed || 0);
+    document.getElementById("sum-points").textContent = String(stats.channelPointsClaimed || 0);
+    document.getElementById("sum-redirects").textContent = String(stats.redirectsRecovered || 0);
+    const statsGameRows = Object.entries(stats.byGame || {})
+      .map(([gameName, entry]) => ({ gameName, ...entry }))
+      .sort((a, b) => (b.watchMinutes || 0) - (a.watchMinutes || 0) || (b.dropsClaimed || 0) - (a.dropsClaimed || 0));
+    const statsWrap = document.getElementById("stats-games-wrap");
+    const statsTbody = document.getElementById("stats-games-tbody");
+    statsWrap.classList.toggle("hidden", statsGameRows.length === 0);
+    statsTbody.innerHTML = "";
+    statsGameRows.forEach((row) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", "", row.gameName));
+      tr.appendChild(el("td", "right mono", formatWatchMins(row.watchMinutes)));
+      tr.appendChild(el("td", "right mono green", row.dropsClaimed || 0));
+      tr.appendChild(el("td", "right mono violet", row.channelPointsClaimed || 0));
+      tr.appendChild(el("td", "right mono amber", row.redirectsRecovered || 0));
+      statsTbody.appendChild(tr);
+    });
+
+    const thresholdHours = Math.max(1, Math.min(72, Number(cfg.expirationAlertHours) || 12));
+    const thresholdMs = thresholdHours * 3600000;
     document.getElementById("last-scan-label").textContent =
       "Last scan: " + (inv.scannedAt ? formatRelative(inv.scannedAt) : "Not scanned yet");
 
@@ -4768,17 +6681,24 @@ html, body {
     if (games.length === 0) {
       const tr = el("tr");
       const td = el("td", "empty", "No inventory data scanned yet. Click Scan Twitch inventory above.");
-      td.colSpan = 6;
+      td.colSpan = 8;
       tr.appendChild(td);
       tbody.appendChild(tr);
     } else {
       games.forEach((g) => {
+        const hasOpen = (g.inProgressCount || 0) > 0 || (g.readyToClaimCount || 0) > 0;
+        const msLeft = g.expiresAt ? Number(g.expiresAt) - Date.now() : Infinity;
+        const isExpiring = hasOpen && g.expiresAt && msLeft > 0 && msLeft <= thresholdMs;
         const tr = el("tr");
-        tr.appendChild(el("td", "", g.gameName));
+        const nameTd = el("td", "", g.gameName + (isExpiring ? " · Ending soon" : ""));
+        if (isExpiring) nameTd.className = "amber";
+        tr.appendChild(nameTd);
         tr.appendChild(el("td", "right mono", g.inProgressCount || 0));
         tr.appendChild(el("td", "right mono violet", g.readyToClaimCount || 0));
         tr.appendChild(el("td", "right mono amber", g.linkRequiredCount || 0));
         tr.appendChild(el("td", "right mono green", g.claimedCount || 0));
+        tr.appendChild(el("td", "right mono muted", g.paidSubOnlyCount || 0));
+        tr.appendChild(el("td", isExpiring ? "right mono amber" : "right mono muted", formatDashTimeLeft(g.expiresAt, g.expiresLabel)));
         const actTd = el("td", "right");
         const lockBtn = el("button", "link-btn", "+ Lock tab");
         lockBtn.type = "button";
@@ -4792,6 +6712,39 @@ html, body {
         tbody.appendChild(tr);
       });
     }
+
+    const expBlock = document.getElementById("expiring-soon-block");
+    const expList = document.getElementById("expiring-soon-list");
+    const expTitle = document.getElementById("expiring-soon-title");
+    expTitle.textContent = "Ending soon (under " + thresholdHours + "h)";
+    const nowExp = Date.now();
+    const expItems = games
+      .filter((g) => {
+        const hasOpen = (g.inProgressCount || 0) > 0 || (g.readyToClaimCount || 0) > 0;
+        return hasOpen && g.expiresAt && Number(g.expiresAt) > nowExp && Number(g.expiresAt) - nowExp <= thresholdMs;
+      })
+      .sort((a, b) => Number(a.expiresAt) - Number(b.expiresAt));
+    expBlock.classList.toggle("hidden", expItems.length === 0);
+    expList.innerHTML = "";
+    expItems.forEach((item) => {
+      const row = el("div", "row-item");
+      row.appendChild(
+        el(
+          "div",
+          "row-title amber",
+          item.gameName + " — " + formatDashTimeLeft(item.expiresAt, item.expiresLabel) + " before campaign ends"
+        )
+      );
+      const lockBtn = el("button", "link-btn", "+ Lock tab");
+      lockBtn.type = "button";
+      lockBtn.addEventListener("click", async () => {
+        await send({ type: "DROPGUARD_BRIDGE_OPEN_LOCKED_TAB", gameName: item.gameName, focus: false });
+        switchView("tabs");
+        showToast("Opened locked tab for " + item.gameName);
+      });
+      row.appendChild(lockBtn);
+      expList.appendChild(row);
+    });
 
     const linkBlock = document.getElementById("link-required-block");
     const linkList = document.getElementById("link-required-list");
@@ -4843,10 +6796,13 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.1.1");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.4.0");
     const cfg = snapshot.config || {};
+    const quietText = cfg.quietHoursEnabled
+      ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
+      : "";
     document.getElementById("preset-summary").textContent =
-      "Vol " + (cfg.volumePercent ?? 1) + "% · Refresh " + (cfg.refreshIntervalMin ?? 20) + "m · Checkup " + (cfg.checkupIntervalMin ?? 60) + "m";
+      "Vol " + (cfg.volumePercent ?? 1) + "% · Refresh " + (cfg.refreshIntervalMin ?? 20) + "m · Checkup " + (cfg.checkupIntervalMin ?? 60) + "m" + quietText;
     renderTabsView();
     renderDropsView();
     populateSettings(cfg);
@@ -4883,6 +6839,48 @@ html, body {
     showToast("Cleared activity history");
   });
 
+  document.getElementById("run-rotation-btn").addEventListener("click", async () => {
+    const res = await send({ type: "DROPGUARD_BRIDGE_RUN_ROTATION" });
+    if (res.ok && res.result?.rotated) {
+      showToast("Rotated to " + res.result.gameName + " (" + res.result.action + ").");
+    } else if (res.ok) {
+      showToast(res.result?.reason || "No queued game needed right now.");
+    } else {
+      showToast(res.error || "Failed to run queue check.", true);
+    }
+    refreshSnapshot();
+  });
+
+  document.getElementById("save-rule-btn").addEventListener("click", () => {
+    const game = String(document.getElementById("rule-game").value || "").trim();
+    if (!game) {
+      showToast("Enter a game name first.", true);
+      return;
+    }
+    const preferred = parseChannelList(document.getElementById("rule-preferred").value);
+    const blocked = parseChannelList(document.getElementById("rule-blocked").value);
+    if (preferred.length === 0 && blocked.length === 0) {
+      delete draftStreamerRules[game];
+    } else {
+      draftStreamerRules[game] = { preferred, blocked };
+    }
+    document.getElementById("rule-game").value = "";
+    document.getElementById("rule-preferred").value = "";
+    document.getElementById("rule-blocked").value = "";
+    settingsDirty = true;
+    renderStreamerRules();
+    showToast("Rule staged — click Save settings to apply.");
+  });
+
+  ["cfg-expiration-enabled", "cfg-prioritize-expiring", "cfg-expiration-hours", "cfg-quiet-enabled", "cfg-quiet-start", "cfg-quiet-end", "cfg-quiet-mode", "cfg-rotation-enabled", "cfg-rotation-max", "cfg-rotation-queue"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", () => {
+      settingsDirty = true;
+    });
+    document.getElementById(id).addEventListener("change", () => {
+      settingsDirty = true;
+    });
+  });
+
   document.querySelectorAll("#ledger-filters .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       ledgerFilter = btn.dataset.filter;
@@ -4891,6 +6889,28 @@ html, body {
       );
       renderDropsView();
     });
+  });
+
+  const DROPS_TAG_PRESETS = ${dropTagPresetListJson};
+  const DEFAULT_TAG = "${DEFAULT_DROPS_TAG}";
+  function syncDashDropTagSelect() {
+    const first = String(document.getElementById("cfg-priority").value || "").split(",")[0].trim();
+    const match = DROPS_TAG_PRESETS.find((t) => t.toLowerCase() === first.toLowerCase());
+    document.getElementById("cfg-drop-tag-lang").value = match || "__custom__";
+  }
+  document.getElementById("cfg-drop-tag-lang").addEventListener("change", () => {
+    const selected = document.getElementById("cfg-drop-tag-lang").value;
+    if (selected === "__custom__") return;
+    const existing = String(document.getElementById("cfg-priority").value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && s.toLowerCase() !== selected.toLowerCase() && s.toLowerCase() !== DEFAULT_TAG.toLowerCase());
+    const next = selected === DEFAULT_TAG ? [DEFAULT_TAG, ...existing] : [selected, ...existing, DEFAULT_TAG];
+    document.getElementById("cfg-priority").value = next.join(", ");
+    settingsDirty = true;
+  });
+  document.getElementById("cfg-priority").addEventListener("input", () => {
+    syncDashDropTagSelect();
   });
 
   document.getElementById("settings-form").addEventListener("input", () => {
@@ -4904,12 +6924,13 @@ html, body {
         .map((s) => s.trim())
         .filter(Boolean);
 
+    const parsedPriority = parseTags(document.getElementById("cfg-priority").value);
     const config = {
       volumePercent: Math.max(1, Math.min(100, Number(document.getElementById("cfg-volume").value) || 1)),
-      refreshIntervalMin: Math.max(1, Number(document.getElementById("cfg-refresh").value) || 20),
-      checkupIntervalMin: Math.max(5, Number(document.getElementById("cfg-checkup").value) || 60),
-      claimSweepIntervalMin: Math.max(1, Number(document.getElementById("cfg-sweep").value) || 1),
-      priorityDropsTags: parseTags(document.getElementById("cfg-priority").value),
+      refreshIntervalMin: Math.max(20, Math.min(120, Number(document.getElementById("cfg-refresh").value) || 20)),
+      checkupIntervalMin: Math.max(60, Math.min(360, Number(document.getElementById("cfg-checkup").value) || 60)),
+      claimSweepIntervalMin: Math.max(5, Math.min(60, Number(document.getElementById("cfg-sweep").value) || 5)),
+      priorityDropsTags: parsedPriority.length > 0 ? parsedPriority : [DEFAULT_TAG],
       customDropsTags: parseTags(document.getElementById("cfg-custom").value),
       twitchUsernameOverride: String(document.getElementById("cfg-username").value || "").trim().replace(/^@+/, ""),
       autoClaimEnabled: document.getElementById("cfg-autoclaim").checked,
@@ -4918,10 +6939,32 @@ html, body {
       chatMentionAlertsEnabled: document.getElementById("cfg-mentions").checked,
       muteTabOnly: document.getElementById("cfg-mutetab").checked,
       keepStreamQualityLowest: document.getElementById("cfg-160p").checked,
+      prefer160pFewestViewers: document.getElementById("cfg-160p-fewest").checked,
+      affiliatesOnlyLowestViewers: document.getElementById("cfg-affiliates-lowest").checked,
       preventTabSleep: document.getElementById("cfg-nosleep").checked,
       pauseWhenAllClaimableComplete: document.getElementById("cfg-pause").checked,
       notificationsEnabled: document.getElementById("cfg-notify").checked,
       notifyOnceForUnlinked: document.getElementById("cfg-notify-once").checked,
+      skipPaidSubCampaigns: document.getElementById("cfg-skip-paid-sub").checked,
+      smartStallDetection: document.getElementById("cfg-smart-stall").checked,
+      expirationAlertsEnabled: document.getElementById("cfg-expiration-enabled").checked,
+      prioritizeExpiringCampaigns: document.getElementById("cfg-prioritize-expiring").checked,
+      expirationAlertHours: Math.max(1, Math.min(72, Number(document.getElementById("cfg-expiration-hours").value) || 12)),
+      quietHoursEnabled: document.getElementById("cfg-quiet-enabled").checked,
+      quietHoursStart: document.getElementById("cfg-quiet-start").value || "23:00",
+      quietHoursEnd: document.getElementById("cfg-quiet-end").value || "07:00",
+      quietHoursMode: document.getElementById("cfg-quiet-mode").value === "park_tabs" ? "park_tabs" : "silence_only",
+      rotationQueueEnabled: document.getElementById("cfg-rotation-enabled").checked,
+      rotationMaxOpenTabs: Math.max(1, Math.min(6, Number(document.getElementById("cfg-rotation-max").value) || 2)),
+      gameRotationQueue: Array.from(
+        new Set(
+          String(document.getElementById("cfg-rotation-queue").value || "")
+            .split("\\n")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        )
+      ),
+      gameStreamerRules: draftStreamerRules,
     };
 
     const res = await send({ type: "DROPGUARD_BRIDGE_UPDATE_CONFIG", config });

@@ -15,8 +15,8 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   notificationsEnabled: true,
   pauseWhenAllClaimableComplete: true,
   notifyOnceForUnlinked: true,
-  customDropsTags: ['DropsAktiverat', 'DropsAktiviert', 'DropsAktiveirt'],
-  priorityDropsTags: ['DropsAktiverat', 'DropsEnabled'],
+  customDropsTags: ['DropsEnabled', 'DropsAktiverat', 'DropsAktiviert'],
+  priorityDropsTags: ['DropsEnabled'],
   preferredLanguageOrder: 'sv,en,de,fr,es',
   keepStreamQualityLowest: true,
   muteTabOnly: true,
@@ -25,7 +25,50 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   autoOpenInventoryTab: false,
   chatMentionAlertsEnabled: true,
   twitchUsernameOverride: '',
+  skipPaidSubCampaigns: true,
+  smartStallDetection: true,
+  prefer160pFewestViewers: true,
+  affiliatesOnlyLowestViewers: true,
+  rotationQueueEnabled: false,
+  rotationMaxOpenTabs: 2,
+  gameRotationQueue: [],
+  gameStreamerRules: {},
+  expirationAlertsEnabled: true,
+  expirationAlertHours: 12,
+  prioritizeExpiringCampaigns: true,
+  quietHoursEnabled: false,
+  quietHoursStart: '23:00',
+  quietHoursEnd: '07:00',
+  quietHoursMode: 'silence_only',
 };
+
+export const MIN_REFRESH_INTERVAL_MIN = 20;
+export const MIN_CHECKUP_INTERVAL_MIN = 60;
+export const MIN_CLAIM_SWEEP_INTERVAL_MIN = 5;
+
+const LEGACY_DEFAULT_CUSTOM_TAGS = 'dropsaktiverat|dropsaktiviert|dropsaktiveirt';
+
+export function migrateLegacyCustomTags(tags: string[] | undefined): string[] {
+  if (!Array.isArray(tags) || tags.length === 0) {
+    return [...DEFAULT_CONFIG.customDropsTags];
+  }
+  const signature = tags.map((t) => String(t).trim().toLowerCase()).join('|');
+  if (signature === LEGACY_DEFAULT_CUSTOM_TAGS) {
+    return [...DEFAULT_CONFIG.customDropsTags];
+  }
+  return tags;
+}
+
+export function clampConfigTimers<T extends Pick<ExtensionConfig, 'refreshIntervalMin' | 'checkupIntervalMin' | 'claimSweepIntervalMin'>>(
+  cfg: T
+): T {
+  return {
+    ...cfg,
+    refreshIntervalMin: Math.max(MIN_REFRESH_INTERVAL_MIN, Number(cfg.refreshIntervalMin) || MIN_REFRESH_INTERVAL_MIN),
+    checkupIntervalMin: Math.max(MIN_CHECKUP_INTERVAL_MIN, Number(cfg.checkupIntervalMin) || MIN_CHECKUP_INTERVAL_MIN),
+    claimSweepIntervalMin: Math.max(MIN_CLAIM_SWEEP_INTERVAL_MIN, Number(cfg.claimSweepIntervalMin) || MIN_CLAIM_SWEEP_INTERVAL_MIN),
+  };
+}
 
 export const INITIAL_GAMES: GameCatalogItem[] = [
   {

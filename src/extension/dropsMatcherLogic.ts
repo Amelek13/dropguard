@@ -3,6 +3,31 @@
 
 export const CANONICAL_DROPS_TAG_ID = 'c2542d6d-cd10-4532-919b-3d19f30a768b';
 
+export interface DropsTagLanguageOption {
+  code: string;
+  label: string;
+  tag: string;
+}
+
+export const DEFAULT_DROPS_TAG = 'DropsEnabled';
+
+export const DROPS_TAG_LANGUAGES: DropsTagLanguageOption[] = [
+  { code: 'en', label: 'English — DropsEnabled (Default)', tag: 'DropsEnabled' },
+  { code: 'sv', label: 'Swedish — DropsAktiverat', tag: 'DropsAktiverat' },
+  { code: 'de', label: 'German — DropsAktiviert', tag: 'DropsAktiviert' },
+  { code: 'fr', label: 'French — DropsActivés', tag: 'DropsActivés' },
+  { code: 'es', label: 'Spanish — DropsActivados', tag: 'DropsActivados' },
+  { code: 'pt', label: 'Portuguese — DropsAtivados', tag: 'DropsAtivados' },
+  { code: 'it', label: 'Italian — DropsAbilitati', tag: 'DropsAbilitati' },
+  { code: 'nl', label: 'Dutch — DropsIngeschakeld', tag: 'DropsIngeschakeld' },
+  { code: 'pl', label: 'Polish — DropsWłączone', tag: 'DropsWłączone' },
+  { code: 'tr', label: 'Turkish — DropsAçık', tag: 'DropsAçık' },
+  { code: 'ru', label: 'Russian — DropsВключены', tag: 'DropsВключены' },
+  { code: 'ja', label: 'Japanese — ドロップ有効', tag: 'ドロップ有効' },
+  { code: 'ko', label: 'Korean — 드롭스활성화', tag: '드롭스활성화' },
+  { code: 'zh', label: 'Chinese — 已启用掉宝', tag: '已启用掉宝' },
+];
+
 export const BUILT_IN_DROPS_LABELS: string[] = [
   // English
   'dropsenabled',

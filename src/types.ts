@@ -79,6 +79,11 @@ export interface NotificationEntry {
   gameName?: string;
 }
 
+export interface GameStreamerRules {
+  preferred: string[];
+  blocked: string[];
+}
+
 export interface ExtensionConfig {
   volumePercent: number;
   refreshIntervalMin: number;
@@ -98,6 +103,21 @@ export interface ExtensionConfig {
   autoOpenInventoryTab: boolean;
   chatMentionAlertsEnabled: boolean;
   twitchUsernameOverride: string;
+  skipPaidSubCampaigns: boolean;
+  smartStallDetection: boolean;
+  prefer160pFewestViewers: boolean;
+  affiliatesOnlyLowestViewers: boolean;
+  rotationQueueEnabled: boolean;
+  rotationMaxOpenTabs: number;
+  gameRotationQueue: string[];
+  gameStreamerRules: Record<string, GameStreamerRules>;
+  expirationAlertsEnabled: boolean;
+  expirationAlertHours: number;
+  prioritizeExpiringCampaigns: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  quietHoursMode: 'silence_only' | 'park_tabs';
 }
 
 export interface ExtensionFileSpec {
@@ -115,7 +135,9 @@ export interface LiveLockedTab {
   categorySlug: string;
   channel: string;
   status: 'watching' | 'paused_complete' | string;
+  manualPaused?: boolean;
   manualUnpaused?: boolean;
+  quietHoursPaused?: boolean;
   lastReason: string;
   lastRefreshAt: number | null;
   lastCheckupAt: number | null;
@@ -123,6 +145,10 @@ export interface LiveLockedTab {
   redirectCount: number;
   excludedChannels: string[];
   volumePercent: number;
+  no160pAttempts?: number;
+  no160pFallback?: boolean;
+  nonAffiliateAttempts?: number;
+  nonAffiliateFallback?: boolean;
 }
 
 export interface LiveOpenTwitchTab {
@@ -143,6 +169,17 @@ export interface LiveInventoryGame {
   readyToClaimCount: number;
   linkRequiredCount: number;
   claimedCount: number;
+  paidSubOnlyCount?: number;
+  expiresAt?: number | null;
+  expiresLabel?: string;
+}
+
+export interface LiveInventoryExpiring {
+  gameName: string;
+  categorySlug: string;
+  expiresAt: number;
+  hoursLeft: number;
+  label: string;
 }
 
 export interface LiveInventoryLinkRequired {
@@ -168,6 +205,22 @@ export interface LiveHistoryEntry {
   message: string;
 }
 
+export interface LiveGameStats {
+  dropsClaimed: number;
+  channelPointsClaimed: number;
+  redirectsRecovered: number;
+  watchMinutes: number;
+}
+
+export interface LiveExtensionStats {
+  dropsClaimed: number;
+  channelPointsClaimed: number;
+  redirectsRecovered: number;
+  totalWatchMinutes: number;
+  byGame: Record<string, LiveGameStats>;
+  updatedAt: number;
+}
+
 export interface LiveExtensionSnapshot {
   version: string;
   syncedAt: number;
@@ -178,10 +231,13 @@ export interface LiveExtensionSnapshot {
   inventory: {
     scannedAt: number;
     inProgressSectionParsed?: boolean;
+    paidSubSkipped?: number;
     linkRequired: LiveInventoryLinkRequired[];
     byGame: LiveInventoryGame[];
+    expiringSoon?: LiveInventoryExpiring[];
   };
   claimLedger: Record<string, LiveClaimLedgerEntry>;
   history: LiveHistoryEntry[];
+  stats?: LiveExtensionStats;
 }
 
