@@ -105,6 +105,7 @@ export interface ExtensionConfig {
   twitchUsernameOverride: string;
   skipPaidSubCampaigns: boolean;
   smartStallDetection: boolean;
+  verifyActiveDropsCampaigns: boolean;
   prefer160pFewestViewers: boolean;
   affiliatesOnlyLowestViewers: boolean;
   rotationQueueEnabled: boolean;

@@ -27,6 +27,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   twitchUsernameOverride: '',
   skipPaidSubCampaigns: true,
   smartStallDetection: true,
+  verifyActiveDropsCampaigns: true,
   prefer160pFewestViewers: true,
   affiliatesOnlyLowestViewers: true,
   rotationQueueEnabled: false,

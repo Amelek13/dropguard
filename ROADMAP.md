@@ -5,6 +5,7 @@ Planned improvements for **DropGuard for Twitch**, keeping everything local, lig
 ## Completed in v1.5.0
 
 - **GitHub Update Watcher**: Automatically watch public GitHub Releases daily (or check manually on demand), alert once per new version (respecting Quiet Hours), and show direct `.zip` download and release-notes links in the popup, built-in dashboard, and studio live view.
+- **Anti-Bait Active Drops Verification**: Reject fake custom `#DropsEnabled` tags by requiring Twitch's `?filter=drops` category directory, verifying against `/drops/campaigns` and official on-page Drops callouts, auto-parking empty Drops directories, and adding an 8-minute watch-time no-progress watchdog.
 
 ## Completed in v1.4.1
 

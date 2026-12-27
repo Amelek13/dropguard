@@ -434,6 +434,10 @@ export function SettingsInstallView({
                 key: 'smartStallDetection' as const,
                 label: 'Smart stall detection (recover frozen video or player error overlays)',
               },
+              {
+                key: 'verifyActiveDropsCampaigns' as const,
+                label: 'Block fake #DropsEnabled bait streams (require verified Twitch Drops filter / active campaign or progress)',
+              },
             ].map((toggle) => (
               <label
                 key={toggle.key}

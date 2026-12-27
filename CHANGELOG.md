@@ -5,6 +5,10 @@ All notable changes to **DropGuard for Twitch** are documented here.
 ## v1.5.0
 
 - **GitHub Update Watcher**: Added configurable public GitHub Releases checking (`https://api.github.com/repos/<owner>/<repo>/releases/latest`, default `Amelek13/DropGuard`) every 24 hours and on demand via **Check updates**. Displays an update banner with direct `.zip` download and release-notes links across the extension popup, built-in `dashboard.html`, and studio live view, sends one desktop notification per new release (respecting Quiet Hours), and preserves all saved settings when you replace the unpacked folder and reload in `chrome://extensions`.
+- **Anti-Bait Active Drops Verification (No Fake `#DropsEnabled` Streams)**: Stops streamers using custom `DropsEnabled` tags on games with no active Twitch Drops campaign from tricking DropGuard into watching bait streams (zero extra Twitch requests):
+  - Enforces Twitch's server-side `?filter=drops` directory filter before picking streams, scopes candidate matching strictly to `<main>`, and automatically parks tabs when `?filter=drops` shows zero live Drops channels.
+  - Parses open campaigns whenever `/drops/campaigns` is visited and skips or parks games that have no active open campaign (and aren't active in Inventory).
+  - Detects official Twitch Drops UI callouts on channel pages, verifies raw locked streams once through `?filter=drops` when needed, and includes an 8-minute watch-time no-progress watchdog that skips bait channels or parks games with zero campaign progress.
 
 ## v1.4.1
 
