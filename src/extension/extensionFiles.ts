@@ -50,6 +50,9 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
       unloadParkedTabs: config.unloadParkedTabs !== false,
       unloadIdleInventoryTab: config.unloadIdleInventoryTab !== false,
       liteStreamMode: config.liteStreamMode !== false,
+      updateCheckEnabled: config.updateCheckEnabled !== false,
+      updateCheckRepo: config.updateCheckRepo || 'Amelek13/DropGuard',
+      updateNotifyDesktop: config.updateNotifyDesktop !== false,
     },
     null,
     2
@@ -58,8 +61,8 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.4.1",
-  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
+  "version": "1.5.0",
+  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, GitHub Update Watcher, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
     "storage",
@@ -69,6 +72,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   ],
   "host_permissions": [
     "https://www.twitch.tv/*",
+    "https://api.github.com/*",
     "http://localhost:3000/*",
     "http://127.0.0.1:3000/*"
   ],
@@ -255,6 +259,8 @@ const STORAGE_KEYS = {
   INVENTORY_TAB_ID: "dropguard_inventory_tab_id",
   DETECTED_USERNAME: "dropguard_detected_username",
   STATS: "dropguard_stats",
+  UPDATE_STATE: "dropguard_update_state",
+  NOTIFIED_UPDATE_VERSION: "dropguard_notified_update_version",
 };
 
 const CLAIM_LOCK_TTL_MS = 45000;
@@ -275,6 +281,7 @@ const MAX_NO_160P_ATTEMPTS = 6;
 const MAX_NON_AFFILIATE_ATTEMPTS = 8;
 const ROTATION_LAUNCH_COOLDOWN_MS = 60 * 1000;
 const MAX_STATS_GAMES = 60;
+const UPDATE_CHECK_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 
 // In-memory guards prevent duplicate claim attempts, duplicate inventory tabs, and rapid Twitch reloads
 const inFlightClaimLocks = new Map();
@@ -289,6 +296,7 @@ let lastDropClaimedAt = 0;
 const REFRESH_ALARM_PREFIX = "dg-refresh-";
 const CHECKUP_ALARM_PREFIX = "dg-checkup-";
 const INVENTORY_SWEEP_ALARM = "dg-inventory-sweep";
+const UPDATE_CHECK_ALARM = "dg-update-check";
 
 function clampConfigTimers(cfg) {
   return {
@@ -547,6 +555,184 @@ async function notifyUser(title, message) {
     message,
     priority: 1,
   });
+}
+
+function normalizeGithubRepo(raw) {
+  let text = String(raw || "").trim();
+  if (!text) return null;
+  text = text
+    .replace(/^https?:\\/\\/(?:www\\.)?github\\.com\\//i, "")
+    .replace(/^\\/+|\\/+$/g, "")
+    .replace(/\\.git$/i, "")
+    .replace(/^\\/+|\\/+$/g, "");
+  const match = /^([A-Za-z0-9_.-]{1,64})\\/([A-Za-z0-9_.-]{1,100})$/.exec(text);
+  if (!match) return null;
+  return { owner: match[1], repo: match[2], slug: match[1] + "/" + match[2] };
+}
+
+function compareSemver(remoteVer, localVer) {
+  const parse = (v) => {
+    const m = /^v?(\\d+)\\.(\\d+)\\.(\\d+)/i.exec(String(v || "").trim());
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const a = parse(remoteVer);
+  const b = parse(localVer);
+  if (!a || !b) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] > b[i]) return 1;
+    if (a[i] < b[i]) return -1;
+  }
+  return 0;
+}
+
+async function getUpdateState() {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.UPDATE_STATE);
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
+  const raw = res[STORAGE_KEYS.UPDATE_STATE];
+  if (!raw || typeof raw !== "object") {
+    return {
+      status: "idle",
+      repo: "Amelek13/DropGuard",
+      currentVersion,
+      checkedAt: 0,
+    };
+  }
+  const latestVersion = raw.latestVersion ? String(raw.latestVersion) : undefined;
+  let status = raw.status || "idle";
+  if (latestVersion && status !== "error") {
+    status = compareSemver(latestVersion, currentVersion) > 0 ? "update_available" : "up_to_date";
+  }
+  return {
+    ...raw,
+    currentVersion,
+    status,
+  };
+}
+
+async function checkForExtensionUpdates({ force = false, notify = true } = {}) {
+  const config = await getConfig();
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
+  if (!force && config.updateCheckEnabled === false) {
+    return await getUpdateState();
+  }
+
+  const parsed = normalizeGithubRepo(config.updateCheckRepo);
+  if (!parsed) {
+    const invalidState = {
+      status: "error",
+      repo: String(config.updateCheckRepo || ""),
+      currentVersion,
+      checkedAt: Date.now(),
+      error: "Set GitHub repo as owner/repo in Settings.",
+    };
+    await chrome.storage.local.set({ [STORAGE_KEYS.UPDATE_STATE]: invalidState });
+    return invalidState;
+  }
+
+  const existing = await getUpdateState();
+  if (
+    !force &&
+    existing &&
+    existing.repo === parsed.slug &&
+    existing.status !== "error" &&
+    existing.checkedAt &&
+    Date.now() - existing.checkedAt < UPDATE_CHECK_COOLDOWN_MS
+  ) {
+    return existing;
+  }
+
+  const apiUrl = "https://api.github.com/repos/" + parsed.owner + "/" + parsed.repo + "/releases/latest";
+  try {
+    const res = await fetch(apiUrl, {
+      headers: { Accept: "application/vnd.github+json" },
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      const errorMsg =
+        res.status === 404
+          ? "No published GitHub release found for " + parsed.slug + "."
+          : res.status === 403 || res.status === 429
+          ? "GitHub API rate limit reached — try again later."
+          : "GitHub returned HTTP " + res.status + ".";
+      const errState = {
+        status: "error",
+        repo: parsed.slug,
+        currentVersion,
+        checkedAt: Date.now(),
+        error: errorMsg,
+      };
+      await chrome.storage.local.set({ [STORAGE_KEYS.UPDATE_STATE]: errState });
+      return errState;
+    }
+
+    const data = await res.json();
+    const rawTag = String(data?.tag_name || data?.name || "").trim();
+    const latestVersion = rawTag.replace(/^v/i, "");
+    const releaseUrl =
+      typeof data?.html_url === "string" && /^https:\\/\\//i.test(data.html_url)
+        ? data.html_url
+        : "https://github.com/" + parsed.slug + "/releases/latest";
+    const assets = Array.isArray(data?.assets) ? data.assets : [];
+    const zipAsset = assets.find(
+      (a) =>
+        typeof a?.name === "string" &&
+        /\\.zip$/i.test(a.name) &&
+        typeof a?.browser_download_url === "string" &&
+        /^https:\\/\\//i.test(a.browser_download_url)
+    );
+    const downloadUrl =
+      zipAsset?.browser_download_url ||
+      (typeof data?.zipball_url === "string" && /^https:\\/\\//i.test(data.zipball_url)
+        ? data.zipball_url
+        : releaseUrl);
+
+    const isNewer = Boolean(latestVersion) && compareSemver(latestVersion, currentVersion) > 0;
+    const nextState = {
+      status: isNewer ? "update_available" : "up_to_date",
+      repo: parsed.slug,
+      currentVersion,
+      latestVersion: latestVersion || currentVersion,
+      releaseUrl,
+      downloadUrl,
+      releaseNotes: String(data?.body || "").trim().slice(0, 1200),
+      publishedAt: typeof data?.published_at === "string" ? data.published_at : "",
+      checkedAt: Date.now(),
+    };
+
+    await chrome.storage.local.set({ [STORAGE_KEYS.UPDATE_STATE]: nextState });
+
+    if (notify && isNewer && config.updateNotifyDesktop !== false) {
+      const notifiedRes = await chrome.storage.local.get(STORAGE_KEYS.NOTIFIED_UPDATE_VERSION);
+      if (notifiedRes[STORAGE_KEYS.NOTIFIED_UPDATE_VERSION] !== nextState.latestVersion) {
+        await chrome.storage.local.set({
+          [STORAGE_KEYS.NOTIFIED_UPDATE_VERSION]: nextState.latestVersion,
+        });
+        await notifyUser(
+          "DropGuard v" + nextState.latestVersion + " available",
+          "Update posted on " + parsed.slug + ". Download the .zip release and reload DropGuard in chrome://extensions."
+        );
+        await pushHistory({
+          kind: "resumed",
+          gameName: "DropGuard",
+          message: "New release v" + nextState.latestVersion + " found on GitHub (" + parsed.slug + ").",
+        });
+      }
+    }
+
+    return nextState;
+  } catch {
+    const netErr = {
+      status: "error",
+      repo: parsed.slug,
+      currentVersion,
+      checkedAt: Date.now(),
+      error: "Network error checking GitHub Releases.",
+    };
+    await chrome.storage.local.set({ [STORAGE_KEYS.UPDATE_STATE]: netErr });
+    return netErr;
+  }
 }
 
 function slugifyGame(gameName) {
@@ -971,8 +1157,10 @@ async function buildDashboardSnapshot() {
       isLocked: Boolean(lockedTabs[t.id]),
     }));
 
+  const updateState = await getUpdateState();
+
   return {
-    version: chrome.runtime.getManifest().version || "1.4.1",
+    version: chrome.runtime.getManifest().version || "1.5.0",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -987,6 +1175,7 @@ async function buildDashboardSnapshot() {
     claimLedger: ledger || {},
     history: Array.isArray(histRes[STORAGE_KEYS.HISTORY]) ? histRes[STORAGE_KEYS.HISTORY] : [],
     stats,
+    updateState,
   };
 }
 
@@ -1009,7 +1198,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.4.1";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
 
   let config;
   if (details?.reason === "update" && Object.keys(existingStored).length > 0) {
@@ -1029,15 +1218,20 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
     periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(config.claimSweepIntervalMin) || 5),
   });
+  chrome.alarms.create(UPDATE_CHECK_ALARM, {
+    periodInMinutes: 1440,
+  });
   await enforceGuardsOnAllLockedTabs();
   await injectIntoExistingTwitchTabs();
   await injectIntoExistingDashboardTabs();
+  void checkForExtensionUpdates({ force: false, notify: true });
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await enforceGuardsOnAllLockedTabs();
   await injectIntoExistingTwitchTabs();
   await injectIntoExistingDashboardTabs();
+  void checkForExtensionUpdates({ force: false, notify: true });
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -1087,6 +1281,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === UPDATE_CHECK_ALARM) {
+    await checkForExtensionUpdates({ force: false, notify: true });
+    return;
+  }
+
   if (alarm.name === INVENTORY_SWEEP_ALARM) {
     const cfg = await getConfig();
     await applyQuietHoursSchedule(cfg);
@@ -2340,6 +2539,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       await enforceGuardsOnAllLockedTabs();
       await applyQuietHoursSchedule(next);
+      if (
+        next.updateCheckRepo !== current.updateCheckRepo ||
+        (next.updateCheckEnabled && !current.updateCheckEnabled)
+      ) {
+        await checkForExtensionUpdates({ force: true, notify: false });
+      }
       // Push updated config to active Twitch tabs immediately
       const twitchTabs = await chrome.tabs.query({ url: "https://www.twitch.tv/*" }).catch(() => []);
       for (const t of twitchTabs) {
@@ -2349,6 +2554,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       const snapshot = await buildDashboardSnapshot();
       sendResponse({ ok: true, snapshot });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_BRIDGE_CHECK_UPDATES") {
+      const updateState = await checkForExtensionUpdates({ force: true, notify: false });
+      const snapshot = await buildDashboardSnapshot();
+      sendResponse({ ok: true, updateState, snapshot });
       return;
     }
 
@@ -4827,6 +5039,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       </div>
     </header>
 
+    <div id="update-banner" class="update-banner hidden"></div>
+
     <section class="section">
       <label for="game-input" class="label">Lock current tab to game</label>
       <div class="lock-row">
@@ -5009,6 +5223,45 @@ input:focus {
   color: #64748b;
   padding: 8px 0;
 }
+
+.update-banner {
+  background: rgba(124, 58, 237, 0.14);
+  border: 1px solid rgba(139, 92, 246, 0.45);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-banner.hidden {
+  display: none;
+}
+
+.update-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f1f5f9;
+}
+
+.update-banner-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.update-banner-link {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c4b5fd;
+  text-decoration: none;
+}
+
+.update-banner-link:hover {
+  color: #ffffff;
+  text-decoration: underline;
+}
 `;
 
   const popupJs = `const gameInput = document.getElementById("game-input");
@@ -5017,12 +5270,58 @@ const tabsList = document.getElementById("tabs-list");
 const historyList = document.getElementById("history-list");
 const currentTabNote = document.getElementById("current-tab-note");
 const claimNowBtn = document.getElementById("claim-now-btn");
+const updateBanner = document.getElementById("update-banner");
+
+function renderUpdateBanner(updateState) {
+  if (!updateBanner) return;
+  if (!updateState || updateState.status !== "update_available" || !updateState.latestVersion) {
+    updateBanner.classList.add("hidden");
+    updateBanner.innerHTML = "";
+    return;
+  }
+  updateBanner.classList.remove("hidden");
+  updateBanner.innerHTML = "";
+  const title = document.createElement("div");
+  title.className = "update-banner-title";
+  title.textContent = "Update available: DropGuard v" + updateState.latestVersion;
+  updateBanner.appendChild(title);
+
+  const actions = document.createElement("div");
+  actions.className = "update-banner-actions";
+  const safeUrl = (u) => (typeof u === "string" && /^https:\\/\\//i.test(u) ? u : "");
+  const dl = safeUrl(updateState.downloadUrl || updateState.releaseUrl);
+  const rel = safeUrl(updateState.releaseUrl);
+  if (dl) {
+    const a = document.createElement("a");
+    a.className = "update-banner-link";
+    a.href = dl;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "Download .zip";
+    actions.appendChild(a);
+  }
+  if (rel) {
+    const a = document.createElement("a");
+    a.className = "update-banner-link";
+    a.href = rel;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "Release notes";
+    actions.appendChild(a);
+  }
+  updateBanner.appendChild(actions);
+}
 
 async function render() {
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const data = await chrome.storage.local.get(["dropguard_locked_tabs", "dropguard_history"]);
+  const data = await chrome.storage.local.get([
+    "dropguard_locked_tabs",
+    "dropguard_history",
+    "dropguard_update_state",
+  ]);
   const lockedTabs = data.dropguard_locked_tabs || {};
   const history = data.dropguard_history || [];
+  renderUpdateBanner(data.dropguard_update_state);
 
   if (activeTab && activeTab.id && lockedTabs[activeTab.id]) {
     currentTabNote.textContent = \`This tab is locked to \${lockedTabs[activeTab.id].gameName}.\`;
@@ -5271,6 +5570,18 @@ render();
       </div>
     </div>
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
+      <label class="check"><input id="updateEnabled" type="checkbox" /> Check GitHub Releases daily for extension updates</label>
+      <label class="check"><input id="updateNotify" type="checkbox" /> Desktop alert once per new release (respects Quiet Hours)</label>
+      <div class="field" style="margin-top:10px;">
+        <label class="label" for="updateRepo">GitHub repository (owner/repo)</label>
+        <input id="updateRepo" type="text" placeholder="Amelek13/DropGuard" />
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:4px;">
+        <button type="button" id="checkUpdatesBtn" style="background:#131822;color:#f1f5f9;border:1px solid #323d52;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;">Check updates now</button>
+        <span id="updateStatus" style="font-size:12px;color:#94a3b8;"></span>
+      </div>
+    </div>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
       <label class="check"><input id="rotationEnabled" type="checkbox" /> Enable automatic game rotation queue</label>
       <div class="field" style="margin-top:10px;">
         <label class="label" for="rotationMaxTabs">Max simultaneous active tabs (1–6)</label>
@@ -5345,9 +5656,48 @@ async function load() {
   document.getElementById("quietHoursStart").value = cfg.quietHoursStart || "23:00";
   document.getElementById("quietHoursEnd").value = cfg.quietHoursEnd || "07:00";
   document.getElementById("quietHoursMode").value = cfg.quietHoursMode === "park_tabs" ? "park_tabs" : "silence_only";
+  document.getElementById("updateEnabled").checked = cfg.updateCheckEnabled !== false;
+  document.getElementById("updateNotify").checked = cfg.updateNotifyDesktop !== false;
+  document.getElementById("updateRepo").value = cfg.updateCheckRepo || "Amelek13/DropGuard";
+  const updRes = await chrome.storage.local.get("dropguard_update_state");
+  renderOptionsUpdateStatus(updRes.dropguard_update_state);
   document.getElementById("rotationEnabled").checked = Boolean(cfg.rotationQueueEnabled);
   document.getElementById("rotationMaxTabs").value = Math.max(1, Math.min(6, Number(cfg.rotationMaxOpenTabs) || 2));
   document.getElementById("rotationQueue").value = (cfg.gameRotationQueue || []).join("\\n");
+}
+
+function renderOptionsUpdateStatus(st) {
+  const el = document.getElementById("updateStatus");
+  if (!el) return;
+  el.textContent = "";
+  if (!st || !st.status || st.status === "idle") {
+    el.textContent = "Not checked yet.";
+    return;
+  }
+  if (st.status === "error") {
+    el.textContent = st.error || "Update check failed.";
+    return;
+  }
+  if (st.status === "update_available" && st.latestVersion) {
+    const txt = document.createTextNode("Update v" + st.latestVersion + " available · ");
+    el.appendChild(txt);
+    const url = typeof st.downloadUrl === "string" && /^https:\\/\\//i.test(st.downloadUrl)
+      ? st.downloadUrl
+      : typeof st.releaseUrl === "string" && /^https:\\/\\//i.test(st.releaseUrl)
+      ? st.releaseUrl
+      : "";
+    if (url) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = "Download .zip";
+      a.style.color = "#c4b5fd";
+      el.appendChild(a);
+    }
+    return;
+  }
+  el.textContent = "Up to date (v" + (st.currentVersion || "1.5.0") + ").";
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
@@ -5407,6 +5757,9 @@ document.getElementById("save-btn").addEventListener("click", async () => {
     quietHoursStart: document.getElementById("quietHoursStart").value || "23:00",
     quietHoursEnd: document.getElementById("quietHoursEnd").value || "07:00",
     quietHoursMode: document.getElementById("quietHoursMode").value === "park_tabs" ? "park_tabs" : "silence_only",
+    updateCheckEnabled: document.getElementById("updateEnabled").checked,
+    updateNotifyDesktop: document.getElementById("updateNotify").checked,
+    updateCheckRepo: String(document.getElementById("updateRepo").value || "").trim(),
     rotationQueueEnabled: document.getElementById("rotationEnabled").checked,
     rotationMaxOpenTabs: clampedMaxTabs,
     gameRotationQueue: parsedQueue,
@@ -5441,14 +5794,26 @@ document.getElementById("save-btn").addEventListener("click", async () => {
   }, 2000);
 });
 
+document.getElementById("checkUpdatesBtn").addEventListener("click", async () => {
+  const statusEl = document.getElementById("updateStatus");
+  if (statusEl) statusEl.textContent = "Checking GitHub...";
+  try {
+    const res = await chrome.runtime.sendMessage({ type: "DROPGUARD_BRIDGE_CHECK_UPDATES" });
+    renderOptionsUpdateStatus(res?.updateState);
+  } catch {
+    if (statusEl) statusEl.textContent = "Extension worker unavailable.";
+  }
+});
+
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.4.1 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.5.0 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
 ## Features
+- **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default \`Amelek13/DropGuard\`), shows an update banner with direct \`.zip\` download and release links in the popup and built-in dashboard, and notifies once per new release (respecting Quiet Hours).
 - **Per-Tab Game Locking**: Run multiple Twitch tabs simultaneously, each locked to a different game.
 - **Low-Resource Optimizations**: Actively unloads background parked tabs and the idle Inventory tab between sweeps, runs Lite Stream Mode CSS on locked streams (collapses chat when Points & @mentions are off), and pauses dashboard polling while hidden.
 - **Watch-Time & Drops Summary**: Local stats inside the built-in dashboard tracking estimated hours saved, drops claimed, Channel Points bonus chests grabbed, and redirects recovered per game.
@@ -5575,7 +5940,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.4.1";
+      let version = "1.5.0";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -5606,6 +5971,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       UPDATE_CONFIG: () => ({ type: "DROPGUARD_BRIDGE_UPDATE_CONFIG", config: payload?.config || {} }),
       CLEAR_HISTORY: () => ({ type: "DROPGUARD_BRIDGE_CLEAR_HISTORY" }),
       RUN_ROTATION: () => ({ type: "DROPGUARD_BRIDGE_RUN_ROTATION" }),
+      CHECK_UPDATES: () => ({ type: "DROPGUARD_BRIDGE_CHECK_UPDATES" }),
     };
 
     const builder = messageMap[action];
@@ -5650,7 +6016,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.4.1",
+    version: chrome.runtime.getManifest().version || "1.5.0",
   });
 })();
 `,
@@ -5672,7 +6038,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.4.1</span>
+          <span id="ext-version" class="brand-ver">v1.5.0</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -5699,6 +6065,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
           </div>
 
           <div class="topbar-actions">
+            <button type="button" id="check-updates-btn" class="btn btn-ghost">Check updates</button>
             <button type="button" id="scan-inv-btn" class="btn btn-secondary">Scan Inventory</button>
             <button type="button" id="refresh-ui-btn" class="btn btn-ghost">Sync</button>
           </div>
@@ -5707,6 +6074,7 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
         <div id="toast" class="toast hidden" role="status"></div>
 
         <main class="content">
+          <div id="update-banner" class="update-banner hidden"></div>
           <!-- Active Tabs View -->
           <section id="view-tabs" class="view">
             <div class="stats-grid">
@@ -6005,6 +6373,27 @@ Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
             <div class="block panel" style="padding:20px;margin-top:16px;">
               <div class="section-bar compact">
                 <div>
+                  <h3 class="subhead no-mb">GitHub Update Watcher</h3>
+                  <p class="section-desc">Checks public GitHub Releases daily for a newer .zip release and links straight to it (Chrome blocks silent unpacked self-overwrites).</p>
+                </div>
+                <button type="button" id="dash-check-updates-btn" class="btn btn-sm">Check updates</button>
+              </div>
+              <div class="settings-grid" style="padding:0;">
+                <div class="checks span-2">
+                  <label class="check"><input id="cfg-update-enabled" type="checkbox" /> <span>Check GitHub Releases automatically every 24h</span></label>
+                  <label class="check"><input id="cfg-update-notify" type="checkbox" /> <span>Desktop notification once per new release (respects Quiet Hours)</span></label>
+                </div>
+                <div class="field span-2">
+                  <label for="cfg-update-repo">GitHub repository (owner/repo)</label>
+                  <input id="cfg-update-repo" type="text" class="input mono" placeholder="Amelek13/DropGuard" />
+                  <span id="dash-update-status" class="hint">Not checked yet.</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="block panel" style="padding:20px;margin-top:16px;">
+              <div class="section-bar compact">
+                <div>
                   <h3 class="subhead no-mb">Automatic Game Rotation Queue</h3>
                   <p class="section-desc">When an active game finishes and parks, DropGuard opens or resumes the next queued game automatically (respects manual pauses and 60s launch cooldown).</p>
                 </div>
@@ -6172,6 +6561,22 @@ html, body {
   border-color: rgba(220, 38, 38, 0.35);
   color: #fecaca;
 }
+
+.update-banner {
+  margin-bottom: 20px;
+  padding: 14px 18px;
+  border-radius: 12px;
+  border: 1px solid rgba(139, 92, 246, 0.45);
+  background: rgba(124, 58, 237, 0.12);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.update-banner-text { font-size: 13px; color: var(--text); }
+.update-banner-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.update-banner-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .content {
   padding: 26px 28px 40px;
@@ -6495,6 +6900,9 @@ html, body {
     document.getElementById("cfg-quiet-start").value = cfg.quietHoursStart || "23:00";
     document.getElementById("cfg-quiet-end").value = cfg.quietHoursEnd || "07:00";
     document.getElementById("cfg-quiet-mode").value = cfg.quietHoursMode === "park_tabs" ? "park_tabs" : "silence_only";
+    document.getElementById("cfg-update-enabled").checked = cfg.updateCheckEnabled !== false;
+    document.getElementById("cfg-update-notify").checked = cfg.updateNotifyDesktop !== false;
+    document.getElementById("cfg-update-repo").value = cfg.updateCheckRepo || "Amelek13/DropGuard";
     document.getElementById("cfg-rotation-enabled").checked = Boolean(cfg.rotationQueueEnabled);
     document.getElementById("cfg-rotation-max").value = Math.max(1, Math.min(6, Number(cfg.rotationMaxOpenTabs) || 2));
     document.getElementById("cfg-rotation-queue").value = (cfg.gameRotationQueue || []).join("\\n");
@@ -6933,15 +7341,95 @@ html, body {
     }
   }
 
+  function renderUpdateState(updateState) {
+    const banner = document.getElementById("update-banner");
+    const statusHint = document.getElementById("dash-update-status");
+    const safeUrl = (u) => (typeof u === "string" && /^https:\\/\\//i.test(u) ? u : "");
+
+    if (statusHint) {
+      if (!updateState || updateState.status === "idle") {
+        statusHint.textContent = "Not checked yet.";
+      } else if (updateState.status === "error") {
+        statusHint.textContent = updateState.error || "Could not check GitHub Releases.";
+      } else if (updateState.status === "update_available" && updateState.latestVersion) {
+        statusHint.textContent =
+          "Update available: v" +
+          updateState.latestVersion +
+          " (installed v" +
+          (updateState.currentVersion || "1.5.0") +
+          ") — checked " +
+          formatRelative(updateState.checkedAt);
+      } else {
+        statusHint.textContent =
+          "Up to date (v" +
+          (updateState.currentVersion || "1.5.0") +
+          ") · checked " +
+          formatRelative(updateState.checkedAt);
+      }
+    }
+
+    if (!banner) return;
+    if (!updateState || updateState.status !== "update_available" || !updateState.latestVersion) {
+      banner.classList.add("hidden");
+      banner.innerHTML = "";
+      return;
+    }
+    banner.classList.remove("hidden");
+    banner.innerHTML = "";
+
+    const info = document.createElement("div");
+    info.appendChild(
+      el(
+        "div",
+        "update-banner-text",
+        "DropGuard v" +
+          updateState.latestVersion +
+          " is available on GitHub (installed: v" +
+          (updateState.currentVersion || "1.5.0") +
+          ")"
+      )
+    );
+    info.appendChild(
+      el(
+        "div",
+        "update-banner-sub",
+        "Download the .zip release, extract over your unpacked folder, and click reload in chrome://extensions."
+      )
+    );
+    banner.appendChild(info);
+
+    const actions = el("div", "update-banner-actions");
+    const dl = safeUrl(updateState.downloadUrl || updateState.releaseUrl);
+    const rel = safeUrl(updateState.releaseUrl);
+    if (dl) {
+      const a = el("a", "btn btn-sm btn-primary", "Download .zip");
+      a.href = dl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.style.textDecoration = "none";
+      actions.appendChild(a);
+    }
+    if (rel) {
+      const a = el("a", "btn btn-sm btn-secondary", "Release notes");
+      a.href = rel;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.style.textDecoration = "none";
+      actions.appendChild(a);
+    }
+    banner.appendChild(actions);
+  }
+
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.4.1");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.5.0");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
       : "";
     document.getElementById("preset-summary").textContent =
       "Vol " + (cfg.volumePercent ?? 1) + "% · Refresh " + (cfg.refreshIntervalMin ?? 20) + "m · Checkup " + (cfg.checkupIntervalMin ?? 60) + "m" + quietText;
+    renderUpdateState(snapshot.updateState);
     renderTabsView();
     renderDropsView();
     populateSettings(cfg);
@@ -6966,6 +7454,22 @@ html, body {
     await send({ type: "DROPGUARD_BRIDGE_SCAN_INVENTORY" });
     showToast("Scanning Twitch Drops inventory...");
   }
+  async function triggerUpdateCheck() {
+    showToast("Checking GitHub Releases...");
+    const res = await send({ type: "DROPGUARD_BRIDGE_CHECK_UPDATES" });
+    const st = res?.updateState;
+    if (!st) {
+      showToast(res?.error || "Unable to check updates.", true);
+    } else if (st.status === "error") {
+      showToast(st.error || "Update check failed.", true);
+    } else if (st.status === "update_available") {
+      showToast("DropGuard v" + st.latestVersion + " is available!");
+    } else {
+      showToast("DropGuard v" + (st.currentVersion || "1.5.0") + " is up to date.");
+    }
+  }
+  document.getElementById("check-updates-btn").addEventListener("click", triggerUpdateCheck);
+  document.getElementById("dash-check-updates-btn").addEventListener("click", triggerUpdateCheck);
   document.getElementById("scan-inv-btn").addEventListener("click", triggerScan);
   document.getElementById("drops-scan-btn").addEventListener("click", triggerScan);
   document.getElementById("refresh-ui-btn").addEventListener("click", async () => {
@@ -7011,7 +7515,7 @@ html, body {
     showToast("Rule staged — click Save settings to apply.");
   });
 
-  ["cfg-expiration-enabled", "cfg-prioritize-expiring", "cfg-expiration-hours", "cfg-quiet-enabled", "cfg-quiet-start", "cfg-quiet-end", "cfg-quiet-mode", "cfg-rotation-enabled", "cfg-rotation-max", "cfg-rotation-queue"].forEach((id) => {
+  ["cfg-expiration-enabled", "cfg-prioritize-expiring", "cfg-expiration-hours", "cfg-quiet-enabled", "cfg-quiet-start", "cfg-quiet-end", "cfg-quiet-mode", "cfg-update-enabled", "cfg-update-notify", "cfg-update-repo", "cfg-rotation-enabled", "cfg-rotation-max", "cfg-rotation-queue"].forEach((id) => {
     document.getElementById(id).addEventListener("input", () => {
       settingsDirty = true;
     });
@@ -7096,6 +7600,9 @@ html, body {
       quietHoursStart: document.getElementById("cfg-quiet-start").value || "23:00",
       quietHoursEnd: document.getElementById("cfg-quiet-end").value || "07:00",
       quietHoursMode: document.getElementById("cfg-quiet-mode").value === "park_tabs" ? "park_tabs" : "silence_only",
+      updateCheckEnabled: document.getElementById("cfg-update-enabled").checked,
+      updateNotifyDesktop: document.getElementById("cfg-update-notify").checked,
+      updateCheckRepo: String(document.getElementById("cfg-update-repo").value || "").trim(),
       rotationQueueEnabled: document.getElementById("cfg-rotation-enabled").checked,
       rotationMaxOpenTabs: Math.max(1, Math.min(6, Number(document.getElementById("cfg-rotation-max").value) || 2)),
       gameRotationQueue: Array.from(

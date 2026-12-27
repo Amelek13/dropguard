@@ -170,7 +170,7 @@ export default function App() {
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[#16a34a]">
                   <span className="h-2 w-2 rounded-full bg-[#16a34a]" />
-                  Live · v{bridge.extensionVersion || '1.4.1'}
+                  Live · v{bridge.extensionVersion || '1.5.0'}
                 </span>
                 <button
                   type="button"
@@ -198,7 +198,7 @@ export default function App() {
                 </button>
               </div>
               <div className="text-[11px] text-[#64748b] leading-snug">
-                Load v1.4.1 extension to control live tabs here.
+                Load v1.5.0 extension to control live tabs here.
               </div>
             </div>
           )}
@@ -335,6 +335,9 @@ export default function App() {
               onResetDemo={resetDemo}
               isLiveConnected={bridge.isLiveActive}
               onRunRotation={() => void bridge.runRotation()}
+              updateState={bridge.snapshot?.updateState}
+              onCheckUpdates={() => void bridge.checkUpdates()}
+              busyAction={bridge.busyAction}
             />
           )}
         </main>

@@ -43,6 +43,9 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   unloadParkedTabs: true,
   unloadIdleInventoryTab: true,
   liteStreamMode: true,
+  updateCheckEnabled: true,
+  updateCheckRepo: 'Amelek13/DropGuard',
+  updateNotifyDesktop: true,
 };
 
 export const MIN_REFRESH_INTERVAL_MIN = 20;

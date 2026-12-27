@@ -121,6 +121,9 @@ export interface ExtensionConfig {
   unloadParkedTabs: boolean;
   unloadIdleInventoryTab: boolean;
   liteStreamMode: boolean;
+  updateCheckEnabled: boolean;
+  updateCheckRepo: string;
+  updateNotifyDesktop: boolean;
 }
 
 export interface ExtensionFileSpec {
@@ -224,6 +227,19 @@ export interface LiveExtensionStats {
   updatedAt: number;
 }
 
+export interface LiveUpdateState {
+  status: 'idle' | 'up_to_date' | 'update_available' | 'error';
+  repo: string;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  checkedAt: number;
+  error?: string;
+}
+
 export interface LiveExtensionSnapshot {
   version: string;
   syncedAt: number;
@@ -242,5 +258,6 @@ export interface LiveExtensionSnapshot {
   claimLedger: Record<string, LiveClaimLedgerEntry>;
   history: LiveHistoryEntry[];
   stats?: LiveExtensionStats;
+  updateState?: LiveUpdateState;
 }
 

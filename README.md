@@ -2,8 +2,9 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.4.1)
+## Features (v1.5.0)
 
+- **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default `Amelek13/DropGuard`), displays an update banner in the popup, built-in dashboard, and studio live view with direct `.zip` download & release links, and sends one desktop notification per new release (respecting Quiet Hours).
 - **Low-Resource Optimizations**: Actively unloads (discards) background parked tabs and the idle `/drops/inventory` tab between sweeps via `chrome.tabs.discard()`, runs **Lite Stream Mode** on locked active streams (disables CSS animations & hides heavy below-the-player panels; collapses chat when Channel Points and `@mentions` are both off), and pauses dashboard polling while hidden.
 - **Watch-Time & Drops Summary**: Tracks local farming totals inside the built-in dashboard and studio live view — estimated hours saved, drops claimed, Channel Points bonus chests grabbed, and redirects recovered — with a per-game breakdown (zero extra requests).
 - **Quiet Hours / Sleep Schedule**: Set local overnight hours to silence notifications automatically or park locked tabs to sleep until morning while respecting manual pauses.
@@ -53,7 +54,7 @@ npm run build
 
 ## Updating After Changes
 
-Re-download **Download Extension (.zip)**, replace the contents of your unpacked folder, and click the reload icon for **DropGuard for Twitch** in `chrome://extensions`. Manually changed settings are saved in `dropguard_user_settings` and backed up via `chrome.storage.sync`, so your preferences carry over automatically across updates and reinstalls.
+When the GitHub Update Watcher alerts you (or when updating manually), download the latest release `.zip`, replace the contents of your unpacked folder, and click the reload icon for **DropGuard for Twitch** in `chrome://extensions`. Manually changed settings are saved in `dropguard_user_settings` and backed up via `chrome.storage.sync`, so your preferences carry over automatically across updates and reinstalls. (Chrome prevents unpacked extensions from silently overwriting their own files on disk.)
 
 ## Privacy & Permissions
 
@@ -61,12 +62,13 @@ DropGuard runs entirely inside your browser with **no external servers, accounts
 
 - **`tabs`**: Manage locked Twitch tabs, mute tab audio, detect inventory tabs, and focus a tab when you click a notification.
 - **`storage`**: Persist your settings, locked game rules, cooldowns, local stats, and claim logs (plus a best-effort Chrome sync settings backup).
-- **`alarms`**: Schedule periodic recovery, inventory checks, and cooldown cleanup while the service worker is idle.
-- **`notifications`**: Show optional browser alerts for claimed drops and chat `@mentions`.
+- **`alarms`**: Schedule periodic recovery, inventory checks, cooldown cleanup, and optional daily GitHub release checks while the service worker is idle.
+- **`notifications`**: Show optional browser alerts for claimed drops, chat `@mentions`, and new GitHub releases.
 - **`scripting`**: Attach DropGuard helpers to already-open Twitch tabs and optional local studio tabs.
-- **Rate-limit protection**: DropGuard makes no direct API/GQL calls—it only interacts with open Twitch tabs, locks minimum timer floors so they can only be raised (20m refresh with jitter, 60m checkup, 5m inventory sweep), adds a 60s redirect cooldown (with 5m burst backoff), and pauses polling when tabs are parked.
+- **Rate-limit protection**: DropGuard makes no direct Twitch API/GQL calls—it only interacts with open Twitch tabs, locks minimum timer floors so they can only be raised (20m refresh with jitter, 60m checkup, 5m inventory sweep), adds a 60s redirect cooldown (with 5m burst backoff), and pauses polling when tabs are parked.
 - **Host permissions**:
   - `https://www.twitch.tv/*` for Drops matching, playback/mute control, Channel Points, and chat `@mention` monitoring.
+  - `https://api.github.com/*` strictly for optional read-only checks of public GitHub Releases metadata when Update Watcher is enabled.
   - `http://localhost:3000/*` and `http://127.0.0.1:3000/*` strictly for optional live sync when running this studio app locally. The extension's built-in `dashboard.html` works natively inside Chrome without needing the local studio server.
 
 ## Roadmap & Changelog

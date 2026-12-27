@@ -6,7 +6,7 @@ import {
   MIN_REFRESH_INTERVAL_MIN,
 } from '../data/seedData';
 import { DEFAULT_DROPS_TAG, DROPS_TAG_LANGUAGES } from '../extension/dropsMatcherLogic';
-import type { ExtensionConfig } from '../types';
+import type { ExtensionConfig, LiveUpdateState } from '../types';
 
 interface SettingsInstallViewProps {
   config: ExtensionConfig;
@@ -15,6 +15,9 @@ interface SettingsInstallViewProps {
   onResetDemo: () => void;
   isLiveConnected?: boolean;
   onRunRotation?: () => void;
+  updateState?: LiveUpdateState;
+  onCheckUpdates?: () => void;
+  busyAction?: string;
 }
 
 export function SettingsInstallView({
@@ -24,6 +27,9 @@ export function SettingsInstallView({
   onResetDemo,
   isLiveConnected = false,
   onRunRotation,
+  updateState,
+  onCheckUpdates,
+  busyAction = '',
 }: SettingsInstallViewProps) {
   const [tagsDraft, setTagsDraft] = useState<string>(config.customDropsTags.join(', '));
   const [priorityDraft, setPriorityDraft] = useState<string>(
@@ -588,6 +594,90 @@ export function SettingsInstallView({
                 <option value="park_tabs">Park locked tabs to sleep &amp; silence notifications</option>
               </select>
             </div>
+          </div>
+
+          {/* GitHub Update Watcher */}
+          <div className="pt-5 border-t border-[#232b3a] space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-semibold text-[#f1f5f9]">
+                  GitHub Update Watcher
+                </h4>
+                <p className="text-xs text-[#64748b] mt-0.5">
+                  Checks public GitHub Releases daily for a newer DropGuard .zip release and links you straight to it (zero Twitch requests; Chrome blocks silent unpacked self-overwrites).
+                </p>
+              </div>
+              {isLiveConnected && onCheckUpdates && (
+                <button
+                  type="button"
+                  onClick={onCheckUpdates}
+                  disabled={busyAction === 'check-updates'}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#323d52] bg-[#0b0e14] hover:bg-[#1a2130] disabled:opacity-60 text-xs font-medium text-[#cbd5e1] cursor-pointer shrink-0"
+                >
+                  {busyAction === 'check-updates' ? 'Checking...' : 'Check updates'}
+                </button>
+              )}
+            </div>
+
+            <label className="flex items-center justify-between gap-4 text-sm text-[#cbd5e1] cursor-pointer">
+              <span>Check GitHub Releases automatically every 24h</span>
+              <input
+                type="checkbox"
+                checked={config.updateCheckEnabled !== false}
+                onChange={(e) => onUpdateConfig({ updateCheckEnabled: e.target.checked })}
+                className="h-4 w-4 accent-[#7c3aed] shrink-0 cursor-pointer"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-4 text-sm text-[#cbd5e1] cursor-pointer">
+              <span>Send desktop alert once per new release (respects Quiet Hours)</span>
+              <input
+                type="checkbox"
+                checked={config.updateNotifyDesktop !== false}
+                onChange={(e) => onUpdateConfig({ updateNotifyDesktop: e.target.checked })}
+                className="h-4 w-4 accent-[#7c3aed] shrink-0 cursor-pointer"
+              />
+            </label>
+
+            <div>
+              <label htmlFor="cfg-update-repo" className="block text-sm text-[#cbd5e1] mb-1.5">
+                GitHub repository (owner/repo)
+              </label>
+              <input
+                id="cfg-update-repo"
+                type="text"
+                placeholder="Amelek13/DropGuard"
+                value={config.updateCheckRepo ?? 'Amelek13/DropGuard'}
+                onChange={(e) => onUpdateConfig({ updateCheckRepo: e.target.value })}
+                className="w-full bg-[#0b0e14] border border-[#232b3a] rounded-lg px-3 py-2 text-sm font-mono text-[#f1f5f9] focus:outline-none focus:border-[#8b5cf6]"
+              />
+            </div>
+
+            {isLiveConnected && updateState && (
+              <div className="text-xs rounded-lg border border-[#232b3a] bg-[#0b0e14] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#94a3b8]">
+                  {updateState.status === 'update_available' && updateState.latestVersion
+                    ? `Update available: v${updateState.latestVersion} (installed v${updateState.currentVersion})`
+                    : updateState.status === 'up_to_date'
+                    ? `Up to date (v${updateState.currentVersion})`
+                    : updateState.status === 'error'
+                    ? updateState.error || 'Could not reach GitHub Releases.'
+                    : 'Not checked yet.'}
+                </span>
+                {updateState.status === 'update_available' &&
+                  updateState.downloadUrl &&
+                  /^https:\/\//i.test(updateState.downloadUrl) && (
+                    <a
+                      href={updateState.downloadUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[#c4b5fd] hover:text-white font-medium"
+                    >
+                      Download .zip
+                    </a>
+                  )}
+              </div>
+            )}
           </div>
 
           {/* Automatic Game Rotation Queue */}

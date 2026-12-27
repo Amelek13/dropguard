@@ -223,6 +223,11 @@ export function useExtensionBridge() {
     [runAction]
   );
 
+  const checkUpdates = useCallback(
+    () => runAction('check-updates', 'CHECK_UPDATES'),
+    [runAction]
+  );
+
   const isLiveActive = connected && useLiveMode;
 
   return {
@@ -251,5 +256,6 @@ export function useExtensionBridge() {
     updateConfig,
     clearHistory,
     runRotation,
+    checkUpdates,
   };
 }

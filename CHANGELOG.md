@@ -2,6 +2,10 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.5.0
+
+- **GitHub Update Watcher**: Added configurable public GitHub Releases checking (`https://api.github.com/repos/<owner>/<repo>/releases/latest`, default `Amelek13/DropGuard`) every 24 hours and on demand via **Check updates**. Displays an update banner with direct `.zip` download and release-notes links across the extension popup, built-in `dashboard.html`, and studio live view, sends one desktop notification per new release (respecting Quiet Hours), and preserves all saved settings when you replace the unpacked folder and reload in `chrome://extensions`.
+
 ## v1.4.1
 
 - **Active Tab Unloading (`chrome.tabs.discard`)**: Background parked tabs (completed, manually paused, or Quiet Hours) and the idle `/drops/inventory` tab between sweeps are now actively discarded to free renderer RAM and CPU immediately instead of waiting for Chrome's Memory Saver. Never discards focused/active tabs or waits during post-claim follow-up scans. Both toggles default on in Settings.

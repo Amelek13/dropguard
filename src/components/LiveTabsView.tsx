@@ -107,8 +107,50 @@ export function LiveTabsView({
     setNewGameName('');
   };
 
+  const latestUpdate = snapshot.updateState;
+  const safeUrl = (u?: string) => (u && /^https:\/\//i.test(u) ? u : '');
+  const updateDownloadUrl = safeUrl(latestUpdate?.downloadUrl || latestUpdate?.releaseUrl);
+  const updateReleaseUrl = safeUrl(latestUpdate?.releaseUrl);
+
   return (
     <div className="space-y-8">
+      {latestUpdate?.status === 'update_available' && latestUpdate.latestVersion && (
+        <div className="rounded-xl border border-[#7c3aed]/50 bg-[#7c3aed]/10 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-[#f1f5f9]">
+              DropGuard v{latestUpdate.latestVersion} is available on GitHub (installed: v{latestUpdate.currentVersion})
+            </div>
+            <p className="text-xs text-[#cbd5e1] mt-0.5">
+              Download the updated ZIP, extract over your unpacked folder, and click reload in chrome://extensions — your saved settings stay intact.
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5 shrink-0">
+            {updateDownloadUrl && (
+              <a
+                href={updateDownloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#7c3aed] hover:bg-[#6d28d9] text-white text-xs font-medium transition-colors"
+              >
+                Download .zip
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+            {updateReleaseUrl && (
+              <a
+                href={updateReleaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#323d52] bg-[#0b0e14] hover:bg-[#1a2130] text-[#cbd5e1] text-xs font-medium transition-colors"
+              >
+                Release notes
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Live Overview Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 border border-[#232b3a] rounded-xl bg-[#131822] divide-y lg:divide-y-0 lg:divide-x divide-[#232b3a]">
         <div className="p-5">
