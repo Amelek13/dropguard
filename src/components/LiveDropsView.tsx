@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Link2Off, Lock, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, Clock, ExternalLink, Heart, Link2Off, Lock, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
+import { getPrimaryDonationUrl } from '../extension/supportConfig';
 import type { LiveClaimLedgerEntry, LiveExtensionSnapshot } from '../types';
 
 interface LiveDropsViewProps {
@@ -218,6 +219,25 @@ export function LiveDropsView({
             </table>
           </div>
         )}
+        <div className="border border-[#232b3a] rounded-xl bg-[#131822] px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-[#94a3b8]">
+            <Heart className="h-4 w-4 text-[#8b5cf6] shrink-0" />
+            <span>
+              {stats.dropsClaimed > 0 || stats.totalWatchMinutes >= 60
+                ? `DropGuard has claimed ${stats.dropsClaimed} drop${stats.dropsClaimed === 1 ? '' : 's'} and saved ${formatWatchDuration(stats.totalWatchMinutes)} so far.`
+                : 'DropGuard is free and runs 100% locally in Chrome.'}
+            </span>
+          </div>
+          <a
+            href={getPrimaryDonationUrl()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#c4b5fd] hover:text-white whitespace-nowrap shrink-0"
+          >
+            Support development
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        </div>
       </section>
 
       {/* Campaigns parsed from /drops/inventory */}

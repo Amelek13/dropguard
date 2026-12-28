@@ -9,6 +9,7 @@ All notable changes to **DropGuard for Twitch** are documented here.
   - Enforces Twitch's server-side `?filter=drops` directory filter before picking streams, scopes candidate matching strictly to `<main>`, and automatically parks tabs when `?filter=drops` shows zero live Drops channels.
   - Parses open campaigns whenever `/drops/campaigns` is visited and skips or parks games that have no active open campaign (and aren't active in Inventory).
   - Detects official Twitch Drops UI callouts on channel pages, verifies raw locked streams once through `?filter=drops` when needed, and includes an 8-minute watch-time no-progress watchdog that skips bait channels or parks games with zero campaign progress.
+- **Timeless Support Links**: Added `.github/FUNDING.yml` and a brand-neutral `SUPPORT.md` hub (plus an optional `/docs/support` GitHub Pages redirect) linked quietly from the extension popup, built-in `dashboard.html` (with claimed drops & hours saved), studio app, and `README.md` so payment tools can be changed anytime without breaking past releases.
 
 ## v1.4.1
 

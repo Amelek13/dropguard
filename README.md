@@ -76,6 +76,10 @@ DropGuard runs entirely inside your browser with **no external servers, accounts
 
 See [ROADMAP.md](./ROADMAP.md) for planned features and [CHANGELOG.md](./CHANGELOG.md) for release notes.
 
+## Support Development
+
+DropGuard is 100% free and open source with zero ads or tracking. If it saves you time farming Twitch Drops, you can support ongoing development on the [Support page](./SUPPORT.md).
+
 ## License
 
 Released under the [MIT License](./LICENSE) — Copyright © 2026 Amelek13.

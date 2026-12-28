@@ -4,6 +4,7 @@ import {
   Code2,
   Download,
   Gift,
+  Heart,
   Layers,
   Link2Off,
   Menu,
@@ -19,6 +20,7 @@ import { ExtensionCodeView } from './components/ExtensionCodeView';
 import { LiveDropsView } from './components/LiveDropsView';
 import { LiveTabsView } from './components/LiveTabsView';
 import { SettingsInstallView } from './components/SettingsInstallView';
+import { getPrimaryDonationUrl } from './extension/supportConfig';
 import { exportExtensionZip } from './extension/zipExporter';
 import { useDropGuardState } from './hooks/useDropGuardState';
 import { useExtensionBridge } from './hooks/useExtensionBridge';
@@ -210,6 +212,15 @@ export default function App() {
             <div>
               Checkup {activeConfig.checkupIntervalMin}m · MV3
             </div>
+            <a
+              href={getPrimaryDonationUrl()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 pt-1 text-[#94a3b8] hover:text-[#c4b5fd] transition-colors font-sans"
+            >
+              <Heart className="h-3.5 w-3.5 text-[#8b5cf6]" />
+              <span>Support DropGuard</span>
+            </a>
           </div>
         </div>
       </aside>
