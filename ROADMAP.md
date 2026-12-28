@@ -2,6 +2,10 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.5.2
+
+- **False Pause & Hydration Fix**: Prevents active Drops tabs from falsely pausing when a newly started game hasn't appeared in Inventory yet, while `/drops/inventory` or `?filter=drops` background tabs are still hydrating, or when `/drops/campaigns` has collapsed accordions.
+
 ## Completed in v1.5.1
 
 - **Auto-Resume Locked Tabs on Browser Restart**: Optional setting (enabled by default) that preserves locked tabs across browser shutdowns, remaps restored Chrome tabs to their new IDs or reopens active streams on startup, and reschedules alarms while respecting manual pauses and Quiet Hours.
@@ -44,6 +48,11 @@ Planned improvements for **DropGuard for Twitch**, keeping everything local, lig
 
 ## Planned
 
-- No upcoming items queued yet — **Export / Import Settings & Rules** was skipped since manually changed settings are already preserved automatically across updates and synced via `chrome.storage.sync`.
+- **Extension Toolbar Badge & "Pause All / Resume All"**: Show a live badge count on the DropGuard toolbar icon (active tabs, `Zz` during Quiet Hours, or `!` when an unlinked account or expiring drop needs attention), plus a one-click **Pause All / Resume All** toggle in the popup and dashboard.
+- **Background Autoplay Guard**: Detect when Chrome's autoplay policy blocks an unmuted `<video>` (`1%` volume) inside newly reopened background tabs on startup and apply a Chrome-safe playback fallback or one-time alert so tabs don't stall at `0%` progress.
+- **One-Click "Lock / Queue Discovered Campaigns"**: Add **Lock Tab** and **Add to Queue** buttons directly next to active campaigns scanned from `/drops/campaigns` and `/drops/inventory` inside the **Drops & Claims** view.
+- **Channel-Restricted Campaign Support**: Read participating creator links when `/drops/campaigns` is open and automatically prioritize eligible channels for campaigns limited to specific streamers.
+- **Auto-Close Finished Tabs Option**: Let users choose between parking completed tabs on the category page (low RAM) or automatically closing them once all claimable drops are claimed.
+- **Direct "Link Account" Shortcut**: Capture the game account-linking prompt URL for unlinked rewards in Inventory and surface a direct link button inside the dashboard.
 
 If this extension gets recognised enough, i might upload it to Chrome Web Store and make future updates automatic.

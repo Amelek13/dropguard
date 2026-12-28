@@ -71,7 +71,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), auto-resumes locked tabs on browser restart, includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, GitHub Update Watcher, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
@@ -523,10 +523,12 @@ function isGameConfirmedActiveCampaign(gameName, categorySlug, campaignsState, i
 
 function isGameVerifiedNoCampaign(gameName, categorySlug, campaignsState, invState) {
   const now = Date.now();
+  // Collapsed campaign accordions on /drops/campaigns hide category links, so never treat partial scans as proof a game lacks Drops
   if (
     !campaignsState?.parsed ||
+    campaignsState?.hasCollapsedAccordions ||
     !Array.isArray(campaignsState.openGames) ||
-    campaignsState.openGames.length === 0 ||
+    campaignsState.openGames.length < 3 ||
     now - Number(campaignsState.scannedAt || 0) > CAMPAIGNS_FRESH_MS
   ) {
     return false;
@@ -762,7 +764,7 @@ function compareSemver(remoteVer, localVer) {
 
 async function getUpdateState() {
   const res = await chrome.storage.local.get(STORAGE_KEYS.UPDATE_STATE);
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.2";
   const raw = res[STORAGE_KEYS.UPDATE_STATE];
   if (!raw || typeof raw !== "object") {
     return {
@@ -786,7 +788,7 @@ async function getUpdateState() {
 
 async function checkForExtensionUpdates({ force = false, notify = true } = {}) {
   const config = await getConfig();
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.2";
   if (!force && config.updateCheckEnabled === false) {
     return await getUpdateState();
   }
@@ -1334,7 +1336,7 @@ async function buildDashboardSnapshot() {
   const updateState = await getUpdateState();
 
   return {
-    version: chrome.runtime.getManifest().version || "1.5.1",
+    version: chrome.runtime.getManifest().version || "1.5.2",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -1372,7 +1374,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.2";
 
   let config;
   if (details?.reason === "update" && Object.keys(existingStored).length > 0) {
@@ -2495,6 +2497,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const campaignsState = {
         scannedAt: Number(report.scannedAt) || Date.now(),
         parsed: Boolean(report.parsed),
+        hasCollapsedAccordions: Boolean(report.hasCollapsedAccordions),
         openGames: Array.isArray(report.openGames) ? report.openGames : [],
       };
       await chrome.storage.local.set({ [STORAGE_KEYS.CAMPAIGNS]: campaignsState });
@@ -2504,7 +2507,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tabs = await getLockedTabs();
         for (const [idStr, lock] of Object.entries(tabs)) {
           if (!lock || lock.status !== "watching" || lock.manualPaused || lock.manualUnpaused) continue;
-          if (lock.officialDropsSignalConfirmed) continue;
+          if (lock.officialDropsSignalConfirmed || lock.viaDropsFilter || lock.seenInInventory) continue;
           if (isGameVerifiedNoCampaign(lock.gameName, lock.categorySlug, campaignsState, invState)) {
             await parkTabNoActiveDrops(
               Number(idStr),
@@ -2766,17 +2769,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           Boolean(lock.streamStartedAt) &&
           nowReport - lock.streamStartedAt < 15 * 60 * 1000;
 
-        // If the inventory page finished loading cleanly and this game has NO open drops left
-        // (either its card shows 0 open drops, it just had a drop claimed, OR it moved completely out of "In Progress"), pause it!
-        const missingFromCleanInProgress =
-          Boolean(report.inProgressSectionParsed) && !mentionedInInProgress && !confirmedOpenWait;
+        // Only mark as "missing from In Progress" if this game was previously confirmed in Inventory (never pause newly started games)
+        const disappearedAfterBeingSeen =
+          Boolean(lock.seenInInventory) &&
+          Boolean(report.inProgressSectionParsed) &&
+          !mentionedInInProgress &&
+          !confirmedOpenWait;
 
         const shouldPause =
           !hasOpenClaimable &&
           !lock.manualUnpaused &&
           config.pauseWhenAllClaimableComplete &&
           lock.status === "watching" &&
-          (matchingGames.length > 0 || justClaimedRecently || missingFromCleanInProgress);
+          (matchingGames.length > 0 || justClaimedRecently || disappearedAfterBeingSeen);
 
         if (shouldPause) {
           lock.status = "paused_complete";
@@ -4404,6 +4409,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     dirObserver.observe(document.body, { childList: true, subtree: true });
   }
 
+  function hasTwitchLoadingPlaceholder(root) {
+    const scope = root || document.querySelector("main") || document.body;
+    if (!scope) return false;
+    return Boolean(
+      scope.querySelector(
+        '[role="progressbar"], .tw-loading-spinner, .tw-placeholder, [data-test-selector*="loading"], [class*="placeholder" i], [class*="skeleton" i], [aria-busy="true"]'
+      )
+    );
+  }
+
   function handleDirectoryPage() {
     if (!isExtensionAlive()) return;
     if (!currentLock) return;
@@ -4475,9 +4490,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const candidates = findDirectoryStreamCandidates();
     if (candidates.length === 0) {
       const mainRoot = document.querySelector("main") || document.body;
-      const hasSpinner = Boolean(
-        mainRoot?.querySelector('[role="progressbar"], .tw-loading-spinner, [data-test-selector*="loading"]')
-      );
+      const isHydrating = document.readyState !== "complete" || hasTwitchLoadingPlaceholder(mainRoot);
       const mainText = (mainRoot?.textContent || "").slice(0, 1200);
       const emptyTextMatched =
         /(?:no channels found|no live channels|there are no live channels|no results found|inga kanaler hittades|inga livekanaler|keine kan[aä]le gefunden|aucune cha[iî]ne trouv[eé]e|ning[uú]n canal encontrado|nessun canale trovato|nenhum canal encontrado|kanal bulunamad[iı])/i.test(
@@ -4488,12 +4501,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             'a[data-a-target="preview-card-image-link"], a[data-a-target="preview-card-channel-link"], a[data-a-target="preview-card-title-link"]'
           ).length
         : 0;
+      const emptyTextMinMs = document.hidden ? 22000 : 10000;
+      const emptyGridMinMs = document.hidden ? 42000 : 18000;
 
       if (
         verifyActive &&
         onDropsFilteredUrl &&
-        !hasSpinner &&
-        ((msSinceEnter >= 9000 && emptyTextMatched) || (msSinceEnter >= 13000 && previewLinksCount === 0))
+        !isHydrating &&
+        ((msSinceEnter >= emptyTextMinMs && emptyTextMatched) || (msSinceEnter >= emptyGridMinMs && previewLinksCount === 0))
       ) {
         if (noVerifiedDropsSentForPath !== location.pathname) {
           noVerifiedDropsSentForPath = location.pathname;
@@ -5028,8 +5043,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         text: raw.slice(inProgMatch.index + inProgMatch[0].length),
       };
     }
-    if (claimedMatch) {
-      // Only a "Claimed" section is present -> nothing in progress at all!
+    if (claimedMatch && Date.now() - pageEnteredAt >= 9000 && !hasTwitchLoadingPlaceholder(main)) {
+      // Only treat missing "In Progress" as truly empty once the page has finished hydrating
       return { parsed: true, text: "" };
     }
     return { parsed: false, text: "" };
@@ -5130,6 +5145,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!location.pathname.startsWith("/drops/inventory")) return;
     if (isInventoryScanning) return;
     if (!force && Date.now() - lastInventoryScanAt < 15000) return;
+
+    const mainRoot = document.querySelector("main") || document.body;
+    // Do not send an empty/partial inventory report while a woken or freshly opened inventory tab is still hydrating
+    if (
+      (document.readyState !== "complete" || hasTwitchLoadingPlaceholder(mainRoot)) &&
+      Date.now() - pageEnteredAt < 25000
+    ) {
+      if (!inventoryFollowUpTimer) {
+        inventoryFollowUpTimer = window.setTimeout(() => {
+          inventoryFollowUpTimer = null;
+          if (!isExtensionAlive()) return;
+          scanAndClaimInventory(true);
+        }, 3000);
+      }
+      return;
+    }
+
     lastInventoryScanAt = Date.now();
     isInventoryScanning = true;
 
@@ -5180,6 +5212,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (txt.length > 2200) return false;
         return (
           /\\d{1,3}\\s*%/.test(txt) ||
+          Boolean(el.querySelector('[role="progressbar"]')) ||
           Boolean(el.querySelector("button")) ||
           isPaidSubCampaignText(txt)
         );
@@ -5257,13 +5290,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         const percentMatches = Array.from(sectionText.matchAll(/(\\d{1,3})\\s*%/g));
-        const inProgressPctCount = isExpiredOrMissedContainer
+        let inProgressPctCount = isExpiredOrMissedContainer
           ? 0
           : percentMatches.filter((m) => {
               const val = Number(m[1]);
               return val >= 0 && val < 100;
             }).length;
         const completePctCount = percentMatches.filter((m) => Number(m[1]) >= 100).length;
+
+        if (!isExpiredOrMissedContainer && inProgressPctCount === 0) {
+          const bars = Array.from(container.querySelectorAll('[role="progressbar"]'));
+          for (const bar of bars) {
+            const valNow = Number(bar.getAttribute("aria-valuenow"));
+            const valMax = Number(bar.getAttribute("aria-valuemax")) || 100;
+            if (Number.isFinite(valNow) && valNow >= 0 && valNow < valMax) {
+              inProgressPctCount += 1;
+            }
+          }
+        }
 
         const needsLink = LINK_REQUIRED_TEXT_RE.test(sectionText) || /(connect|anslut|koppla)/i.test(sectionText);
         const hasClaimedText = /(claimed|hämtad|abgeholt|réclamé|reclamado|riscattato|resgatado)/i.test(sectionText);
@@ -5315,24 +5359,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     const mainRoot = document.querySelector("main") || document.body;
     if (!mainRoot) return;
+    if (hasTwitchLoadingPlaceholder(mainRoot) && now - pageEnteredAt < 20000) return;
 
-    const openMap = new Map();
-    const candidates = Array.from(
-      mainRoot.querySelectorAll('a[href*="/directory/category/"], a[href*="/directory/game/"]')
-    );
-
-    for (const link of candidates) {
-      if (statusBannerEl && statusBannerEl.contains(link)) continue;
-      if (isElementInsideNonClaimableSection(link)) continue;
-
-      const card =
-        link.closest('article, section, [data-a-target*="campaign"], [data-test-selector*="campaign"]') ||
-        link.parentElement?.parentElement?.parentElement;
-      const cardText = card ? card.textContent || "" : "";
-      if (currentConfig.skipPaidSubCampaigns !== false && isPaidSubCampaignText(cardText)) continue;
-
-      let insideClosed = false;
-      let node = link.parentElement;
+    const isInsideClosedSection = (el) => {
+      let node = el.parentElement;
       while (node && node !== mainRoot) {
         const heading = node.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > div > h2, :scope > div > h3");
         const headingText = (heading?.textContent || "").trim();
@@ -5342,12 +5372,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             headingText
           )
         ) {
-          insideClosed = true;
-          break;
+          return true;
         }
         node = node.parentElement;
       }
-      if (insideClosed) continue;
+      return false;
+    };
+
+    const openMap = new Map();
+    const candidates = Array.from(
+      mainRoot.querySelectorAll('a[href*="/directory/category/"], a[href*="/directory/game/"]')
+    );
+
+    for (const link of candidates) {
+      if (statusBannerEl && statusBannerEl.contains(link)) continue;
+      if (isElementInsideNonClaimableSection(link)) continue;
+      if (isInsideClosedSection(link)) continue;
+
+      const card =
+        link.closest('article, section, [data-a-target*="campaign"], [data-test-selector*="campaign"]') ||
+        link.parentElement?.parentElement?.parentElement;
+      const cardText = card ? card.textContent || "" : "";
+      if (currentConfig.skipPaidSubCampaigns !== false && isPaidSubCampaignText(cardText)) continue;
 
       const gameName = (link.textContent || "").trim();
       const categorySlug = extractSlugFromCategoryLink(link);
@@ -5358,11 +5404,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     }
 
-    const openGames = Array.from(openMap.values());
-    const hasSpinner = Boolean(
-      mainRoot.querySelector('[role="progressbar"], .tw-loading-spinner, [data-test-selector*="loading"]')
+    // Also inspect collapsed campaign accordion headers so games without expanded category links are still recognized
+    const accordionBtns = Array.from(mainRoot.querySelectorAll('button[aria-expanded]'));
+    const hasCollapsedAccordions = accordionBtns.some(
+      (btn) => btn.getAttribute("aria-expanded") === "false" && !isInsideClosedSection(btn)
     );
-    const parsed = openGames.length > 0 || !hasSpinner;
+    for (const btn of accordionBtns) {
+      if (statusBannerEl && statusBannerEl.contains(btn)) continue;
+      if (isElementInsideNonClaimableSection(btn) || isInsideClosedSection(btn)) continue;
+      const headerTitleEl =
+        btn.querySelector("h1, h2, h3, h4, p") ||
+        btn;
+      const rawTitle = (headerTitleEl.textContent || btn.querySelector("img[alt]")?.getAttribute("alt") || "")
+        .split(/\\n|\\r/)[0]
+        .trim();
+      if (!rawTitle || rawTitle.length > 90) continue;
+      const slug = matcher.slugifyGameName ? matcher.slugifyGameName(rawTitle) : "";
+      const key = slug || rawTitle.toLowerCase();
+      if (key && !openMap.has(key)) {
+        openMap.set(key, { gameName: rawTitle, categorySlug: slug });
+      }
+    }
+
+    const openGames = Array.from(openMap.values());
+    const isStillLoading = document.readyState !== "complete" || hasTwitchLoadingPlaceholder(mainRoot);
+    const parsed = !isStillLoading;
     lastCampaignsScanAt = now;
 
     safeSendMessage({
@@ -5370,6 +5436,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       report: {
         scannedAt: now,
         parsed,
+        hasCollapsedAccordions,
         openGames,
       },
     });
@@ -5386,7 +5453,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     const officialCalloutEls = Array.from(
       scope.querySelectorAll(
-        '[data-a-target*="drops-callout"], [data-test-selector*="drops-callout"], [data-a-target*="drops-campaign"], [data-test-selector*="drops-campaign"]'
+        '[data-a-target*="drops-callout"], [data-test-selector*="drops-callout"], [data-a-target*="drops-campaign"], [data-test-selector*="drops-campaign"], [data-a-target*="drops-badge"], [data-test-selector*="drops-badge"]'
       )
     );
     if (officialCalloutEls.some((el) => !statusBannerEl || !statusBannerEl.contains(el))) {
@@ -5856,6 +5923,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   bootstrap();
+  document.addEventListener("visibilitychange", () => {
+    if (!isExtensionAlive() || document.hidden) return;
+    if (isDirectoryCategoryPage() && currentLock && currentLock.status !== "paused_complete") {
+      noVerifiedDropsSentForPath = "";
+      window.setTimeout(handleDirectoryPage, 500);
+    } else if (isDropsCampaignsPage()) {
+      window.setTimeout(() => scanOpenCampaignsPage(true), 500);
+    }
+  });
   intervalIds.push(
     setInterval(() => {
       if (!isExtensionAlive()) return;
@@ -6596,7 +6672,7 @@ function renderOptionsUpdateStatus(st) {
     }
     return;
   }
-  el.textContent = "Up to date (v" + (st.currentVersion || "1.5.1") + ").";
+  el.textContent = "Up to date (v" + (st.currentVersion || "1.5.2") + ").";
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
@@ -6709,7 +6785,7 @@ document.getElementById("checkUpdatesBtn").addEventListener("click", async () =>
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.5.1 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.5.2 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
@@ -6845,7 +6921,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.5.1";
+      let version = "1.5.2";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -6921,7 +6997,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.5.1",
+    version: chrome.runtime.getManifest().version || "1.5.2",
   });
 })();
 `,
@@ -6943,7 +7019,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.5.1</span>
+          <span id="ext-version" class="brand-ver">v1.5.2</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -8297,13 +8373,13 @@ html, body {
           "Update available: v" +
           updateState.latestVersion +
           " (installed v" +
-          (updateState.currentVersion || "1.5.1") +
+          (updateState.currentVersion || "1.5.2") +
           ") — checked " +
           formatRelative(updateState.checkedAt);
       } else {
         statusHint.textContent =
           "Up to date (v" +
-          (updateState.currentVersion || "1.5.1") +
+          (updateState.currentVersion || "1.5.2") +
           ") · checked " +
           formatRelative(updateState.checkedAt);
       }
@@ -8326,7 +8402,7 @@ html, body {
         "DropGuard v" +
           updateState.latestVersion +
           " is available on GitHub (installed: v" +
-          (updateState.currentVersion || "1.5.1") +
+          (updateState.currentVersion || "1.5.2") +
           ")"
       )
     );
@@ -8363,7 +8439,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.5.1");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.5.2");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
@@ -8406,7 +8482,7 @@ html, body {
     } else if (st.status === "update_available") {
       showToast("DropGuard v" + st.latestVersion + " is available!");
     } else {
-      showToast("DropGuard v" + (st.currentVersion || "1.5.1") + " is up to date.");
+      showToast("DropGuard v" + (st.currentVersion || "1.5.2") + " is up to date.");
     }
   }
   document.getElementById("check-updates-btn").addEventListener("click", triggerUpdateCheck);

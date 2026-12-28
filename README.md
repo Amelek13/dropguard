@@ -2,7 +2,7 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.5.1)
+## Features (v1.5.2)
 
 - **Auto-Resume Locked Tabs on Browser Restart**: Preserves active locked tabs across browser restarts (optional in Settings, enabled by default). Automatically remaps Chrome's restored/discarded tabs to their new tab IDs or reopens missing active locked streams while respecting manual pauses and Quiet Hours.
 - **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default `Amelek13/DropGuard`), displays an update banner in the popup, built-in dashboard, and studio live view with direct `.zip` download & release links, and sends one desktop notification per new release (respecting Quiet Hours).

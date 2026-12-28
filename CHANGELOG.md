@@ -2,6 +2,14 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.5.2
+
+- **Fixed False "No Active Drops" & Premature Completion Pauses**:
+  - **Only auto-pause when confirmed**: `DROPGUARD_INVENTORY_REPORT` no longer pauses a newly locked or active game just because it has not appeared in Twitch's **In Progress** section yet—a watching tab now auto-pauses only when its Inventory card reports `0` open/claimable drops, right after a confirmed claim, or after it was previously seen in Inventory and later moved out.
+  - **Hydration & skeleton awareness**: Both `/drops/inventory` and `?filter=drops` category directories now detect Twitch loading skeletons/placeholders and wait longer in throttled background tabs (`~40s` vs `18s`) before concluding a directory has no live Drops streams or sending an Inventory report.
+  - **Safe `/drops/campaigns` accordion parsing**: Collapsed campaign accordion headers are now read directly, partial scans with unexpanded accordions no longer falsely flag active games as missing campaigns, and active `?filter=drops`-verified streams are never aborted by partial campaign scans.
+  - **Progress bar fallback**: Inventory scanning now also reads `<div role="progressbar" aria-valuenow>` elements in case Twitch displays minutes instead of `%` text.
+
 ## v1.5.1
 
 - **Fixed Locked Tabs Not Auto-Resuming on Browser Restart**:
