@@ -41,3 +41,5 @@ Planned improvements for **DropGuard for Twitch**, keeping everything local, lig
 ## Planned
 
 - No upcoming items queued yet — **Export / Import Settings & Rules** was skipped since manually changed settings are already preserved automatically across updates and synced via `chrome.storage.sync`.
+
+If this extension gets recognised enough, i might upload it to Chrome Web Store and make future updates automatic.
