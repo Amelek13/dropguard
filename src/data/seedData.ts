@@ -44,6 +44,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   unloadParkedTabs: true,
   unloadIdleInventoryTab: true,
   liteStreamMode: true,
+  autoResumeOnStartup: true,
   updateCheckEnabled: true,
   updateCheckRepo: 'Amelek13/DropGuard',
   updateNotifyDesktop: true,

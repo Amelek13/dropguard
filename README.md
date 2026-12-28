@@ -2,8 +2,9 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.5.0)
+## Features (v1.5.1)
 
+- **Auto-Resume Locked Tabs on Browser Restart**: Preserves active locked tabs across browser restarts (optional in Settings, enabled by default). Automatically remaps Chrome's restored/discarded tabs to their new tab IDs or reopens missing active locked streams while respecting manual pauses and Quiet Hours.
 - **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default `Amelek13/DropGuard`), displays an update banner in the popup, built-in dashboard, and studio live view with direct `.zip` download & release links, and sends one desktop notification per new release (respecting Quiet Hours).
 - **Anti-Bait Active Drops Verification**: Prevents fake `#DropsEnabled` tags from luring DropGuard onto games with no active Twitch Drops campaign. Strictly enforces Twitch's server-side `?filter=drops` category view, verifies against open `/drops/campaigns` and official on-page Twitch Drops callouts, auto-parks empty categories instead of looping, and includes an 8-minute no-progress inventory watchdog (zero extra Twitch API requests).
 - **Low-Resource Optimizations**: Actively unloads (discards) background parked tabs and the idle `/drops/inventory` tab between sweeps via `chrome.tabs.discard()`, runs **Lite Stream Mode** on locked active streams (disables CSS animations & hides heavy below-the-player panels; collapses chat when Channel Points and `@mentions` are both off), and pauses dashboard polling while hidden.

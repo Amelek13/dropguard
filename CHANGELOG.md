@@ -2,6 +2,14 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.5.1
+
+- **Fixed Locked Tabs Not Auto-Resuming on Browser Restart**:
+  - Preserves active locked tabs across browser restarts via a startup lock snapshot (`dropguard_startup_locks`) when closing Chrome (`isWindowClosing`) or restarting abruptly, while still permanently deleting locks when you unlock or close an individual tab.
+  - On Chrome startup (`chrome.runtime.onStartup`), remaps Chrome's restored/discarded Twitch tabs to their new `tabId`s, wakes/reloads them so stream playback and Drops checks resume immediately, or reopens missing active locked tabs in the background and restores keep-alive alarms and tab-mute/anti-sleep guards.
+  - Respects manual pauses (`manualPaused`) and active Quiet Hours (`park_tabs` mode), and cleans up stale pre-restart alarms and `tabs.onReplaced` ID swaps.
+  - Added the optional **Auto-resume locked tabs when restarting the browser** toggle (enabled by default) in the studio Settings, extension Options page, and built-in `dashboard.html`.
+
 ## v1.5.0
 
 - **GitHub Update Watcher**: Added configurable public GitHub Releases checking (`https://api.github.com/repos/<owner>/<repo>/releases/latest`, default `Amelek13/DropGuard`) every 24 hours and on demand via **Check updates**. Displays an update banner with direct `.zip` download and release-notes links across the extension popup, built-in `dashboard.html`, and studio live view, sends one desktop notification per new release (respecting Quiet Hours), and preserves all saved settings when you replace the unpacked folder and reload in `chrome://extensions`.

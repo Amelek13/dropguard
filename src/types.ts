@@ -122,6 +122,7 @@ export interface ExtensionConfig {
   unloadParkedTabs: boolean;
   unloadIdleInventoryTab: boolean;
   liteStreamMode: boolean;
+  autoResumeOnStartup: boolean;
   updateCheckEnabled: boolean;
   updateCheckRepo: string;
   updateNotifyDesktop: boolean;

@@ -465,6 +465,10 @@ export function SettingsInstallView({
                 key: 'liteStreamMode' as const,
                 label: 'Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points & @mentions are off)',
               },
+              {
+                key: 'autoResumeOnStartup' as const,
+                label: 'Auto-resume locked tabs when restarting the browser (remaps restored tabs or reopens active streams)',
+              },
             ].map((toggle) => (
               <label
                 key={toggle.key}

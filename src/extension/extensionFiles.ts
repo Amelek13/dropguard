@@ -59,6 +59,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
       unloadParkedTabs: config.unloadParkedTabs !== false,
       unloadIdleInventoryTab: config.unloadIdleInventoryTab !== false,
       liteStreamMode: config.liteStreamMode !== false,
+      autoResumeOnStartup: config.autoResumeOnStartup !== false,
       updateCheckEnabled: config.updateCheckEnabled !== false,
       updateCheckRepo: config.updateCheckRepo || 'Amelek13/DropGuard',
       updateNotifyDesktop: config.updateNotifyDesktop !== false,
@@ -70,8 +71,8 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.5.0",
-  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, GitHub Update Watcher, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
+  "version": "1.5.1",
+  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), auto-resumes locked tabs on browser restart, includes a built-in live Dashboard with Watch-Time & Drops Summary, Quiet Hours / Sleep Schedule, GitHub Update Watcher, auto-claims Drops with Claim Lock/30s cooldown/confirmation, skips paid sub-only campaigns, detects stalled video playback, reuses one Inventory tab, auto-claims Channel Points, alerts on chat @mentions, parks completed tabs to save memory, and replaces locked tab favicons.",
   "permissions": [
     "tabs",
     "storage",
@@ -260,6 +261,7 @@ const STORAGE_KEYS = {
   USER_SETTINGS: "dropguard_user_settings",
   CONFIG_SYNC_BACKUP: "dropguard_config_backup",
   TABS: "dropguard_locked_tabs",
+  STARTUP_LOCK_SNAPSHOT: "dropguard_startup_locks",
   INVENTORY: "dropguard_inventory_state",
   NOTIFIED_UNLINKED: "dropguard_notified_unlinked",
   NOTIFIED_EXPIRING: "dropguard_notified_expiring",
@@ -299,6 +301,7 @@ const inFlightClaimLocks = new Map();
 const notificationTabMap = new Map();
 const tabRedirectHistory = new Map();
 let isOpeningInventoryTab = false;
+let isRestoringStartupTabs = false;
 let lastInventoryAutoOpenAt = 0;
 let lastInventorySweepAt = 0;
 let lastRotationLaunchAt = 0;
@@ -409,8 +412,61 @@ async function getLockedTabs() {
   return res[STORAGE_KEYS.TABS] || {};
 }
 
+function startupLockKey(lock) {
+  const slug = String(lock?.categorySlug || "").trim().toLowerCase();
+  if (slug) return slug;
+  return normGameName(lock?.gameName || "");
+}
+
+async function getStartupLockSnapshot() {
+  const res = await chrome.storage.local.get(STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT);
+  const raw = res[STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT];
+  return raw && typeof raw === "object" ? raw : {};
+}
+
+async function upsertStartupLockSnapshots(locksList) {
+  if (!Array.isArray(locksList) || locksList.length === 0) return;
+  const snap = await getStartupLockSnapshot();
+  let changed = false;
+  for (const lock of locksList) {
+    if (!lock || !lock.gameName) continue;
+    const key = startupLockKey(lock);
+    if (!key) continue;
+    snap[key] = { ...lock, savedAt: Date.now() };
+    changed = true;
+  }
+  if (changed) {
+    await chrome.storage.local.set({ [STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT]: snap });
+  }
+}
+
+async function removeStartupLockSnapshot(lock) {
+  if (!lock) return;
+  const key = startupLockKey(lock);
+  if (!key) return;
+  const snap = await getStartupLockSnapshot();
+  if (snap[key]) {
+    delete snap[key];
+    await chrome.storage.local.set({ [STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT]: snap });
+  }
+}
+
+async function replaceStartupLockSnapshotFromTabs(tabs) {
+  const nextSnap = {};
+  for (const lock of Object.values(tabs || {})) {
+    if (!lock || !lock.gameName) continue;
+    const key = startupLockKey(lock);
+    if (!key) continue;
+    nextSnap[key] = { ...lock, savedAt: Date.now() };
+  }
+  await chrome.storage.local.set({ [STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT]: nextSnap });
+}
+
 async function saveLockedTabs(tabs) {
   await chrome.storage.local.set({ [STORAGE_KEYS.TABS]: tabs });
+  if (!isRestoringStartupTabs && tabs && Object.keys(tabs).length > 0) {
+    await upsertStartupLockSnapshots(Object.values(tabs));
+  }
 }
 
 function normGameName(v) {
@@ -706,7 +762,7 @@ function compareSemver(remoteVer, localVer) {
 
 async function getUpdateState() {
   const res = await chrome.storage.local.get(STORAGE_KEYS.UPDATE_STATE);
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
   const raw = res[STORAGE_KEYS.UPDATE_STATE];
   if (!raw || typeof raw !== "object") {
     return {
@@ -730,7 +786,7 @@ async function getUpdateState() {
 
 async function checkForExtensionUpdates({ force = false, notify = true } = {}) {
   const config = await getConfig();
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
   if (!force && config.updateCheckEnabled === false) {
     return await getUpdateState();
   }
@@ -1278,7 +1334,7 @@ async function buildDashboardSnapshot() {
   const updateState = await getUpdateState();
 
   return {
-    version: chrome.runtime.getManifest().version || "1.5.0",
+    version: chrome.runtime.getManifest().version || "1.5.1",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -1316,7 +1372,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.5.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.5.1";
 
   let config;
   if (details?.reason === "update" && Object.keys(existingStored).length > 0) {
@@ -1339,26 +1395,313 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   chrome.alarms.create(UPDATE_CHECK_ALARM, {
     periodInMinutes: 1440,
   });
+  const currentLocked = await getLockedTabs();
+  for (const [idStr, lock] of Object.entries(currentLocked)) {
+    await scheduleAlarmsForTab(Number(idStr), lock, { onlyIfChanged: true });
+  }
   await enforceGuardsOnAllLockedTabs();
   await injectIntoExistingTwitchTabs();
   await injectIntoExistingDashboardTabs();
   void checkForExtensionUpdates({ force: false, notify: true });
 });
+
+function matchRestoredTabForLock(lock, openTwitchTabs, usedTabIds) {
+  const slug = String(lock?.categorySlug || slugifyGame(lock?.gameName)).toLowerCase();
+  const channel = String(lock?.channel || "").trim().toLowerCase();
+
+  // 1. Exact tabId match if Chrome kept the same ID
+  const exact = openTwitchTabs.find((t) => t.id === Number(lock?.tabId) && !usedTabIds.has(t.id));
+  if (exact) return exact;
+
+  // 2. Restored tab still pointing at the same streamer channel
+  if (channel && !["directory", "drops", "settings", "subscriptions", "inventory", "wallet"].includes(channel)) {
+    const byChannel = openTwitchTabs.find((t) => {
+      if (!t.id || usedTabIds.has(t.id)) return false;
+      const raw = String(t.url || t.pendingUrl || "").toLowerCase();
+      return raw.includes(\`twitch.tv/\${channel}\`);
+    });
+    if (byChannel) return byChannel;
+  }
+
+  // 3. Restored tab sitting on that game's directory/category page
+  if (slug) {
+    const byDir = openTwitchTabs.find((t) => {
+      if (!t.id || usedTabIds.has(t.id)) return false;
+      const raw = String(t.url || t.pendingUrl || "").toLowerCase();
+      return raw.includes(\`/directory/category/\${slug}\`) || raw.includes(\`/directory/game/\${slug}\`);
+    });
+    if (byDir) return byDir;
+  }
+
+  return null;
+}
+
+async function restoreLockedTabsOnStartup() {
+  if (isRestoringStartupTabs) return;
+  isRestoringStartupTabs = true;
+  try {
+    // Allow Chrome's session restore a moment to recreate tabs before remapping or reopening
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+
+    const [config, storedTabs, startupSnap, allOpenTabs] = await Promise.all([
+      getConfig(),
+      getLockedTabs(),
+      getStartupLockSnapshot(),
+      chrome.tabs.query({}).catch(() => []),
+    ]);
+
+    const openIdSet = new Set((allOpenTabs || []).map((t) => t.id).filter(Boolean));
+    const openTwitchTabs = (allOpenTabs || []).filter((t) => {
+      const raw = String(t?.url || t?.pendingUrl || "").toLowerCase();
+      return t?.id && raw.startsWith("https://www.twitch.tv/");
+    });
+
+    if (config.autoResumeOnStartup === false) {
+      // Auto-resume disabled: prune dead tab IDs and discard pending browser-restart snapshots
+      const surviving = {};
+      for (const [idStr, lock] of Object.entries(storedTabs || {})) {
+        const numId = Number(idStr);
+        if (openIdSet.has(numId) && lock) {
+          surviving[numId] = lock;
+        } else {
+          await clearAlarmsForTab(numId);
+        }
+      }
+      await chrome.storage.local.set({
+        [STORAGE_KEYS.TABS]: surviving,
+        [STORAGE_KEYS.STARTUP_LOCK_SNAPSHOT]: {},
+      });
+      return;
+    }
+
+    // Merge startup snapshot (from clean window-close exit) with any stored locks (from crash/abrupt exit)
+    const candidatesByKey = new Map();
+    for (const lock of Object.values(startupSnap || {})) {
+      if (!lock || !lock.gameName) continue;
+      const key = startupLockKey(lock);
+      if (key) candidatesByKey.set(key, lock);
+    }
+    for (const lock of Object.values(storedTabs || {})) {
+      if (!lock || !lock.gameName) continue;
+      const key = startupLockKey(lock);
+      if (!key) continue;
+      const prev = candidatesByKey.get(key);
+      if (!prev || openIdSet.has(Number(lock.tabId)) || (lock.savedAt || 0) >= (prev.savedAt || 0)) {
+        candidatesByKey.set(key, lock);
+      }
+    }
+
+    if (candidatesByKey.size === 0) return;
+
+    const quietParkNow = isWithinQuietHours(config) && config.quietHoursMode === "park_tabs";
+    const preferFewest =
+      config.prefer160pFewestViewers !== false || config.affiliatesOnlyLowestViewers !== false;
+    const nextTabs = {};
+    const usedTabIds = new Set();
+    const resumedGames = [];
+
+    for (const lock of candidatesByKey.values()) {
+      const matchedTab = matchRestoredTabForLock(lock, openTwitchTabs, usedTabIds);
+
+      if (lock.manualPaused) {
+        if (matchedTab?.id) {
+          usedTabIds.add(matchedTab.id);
+          nextTabs[matchedTab.id] = {
+            ...lock,
+            tabId: matchedTab.id,
+            status: "paused_complete",
+            manualPaused: true,
+          };
+        }
+        continue;
+      }
+
+      const wasOnlyQuietPaused = Boolean(lock.quietHoursPaused);
+      const wasActiveBeforeClose = lock.status !== "paused_complete" || wasOnlyQuietPaused;
+
+      // Completed & parked tabs stay preserved if Chrome restored them, without spamming new tabs for finished games
+      if (!wasActiveBeforeClose) {
+        if (matchedTab?.id) {
+          usedTabIds.add(matchedTab.id);
+          nextTabs[matchedTab.id] = {
+            ...lock,
+            tabId: matchedTab.id,
+            status: "paused_complete",
+          };
+        }
+        continue;
+      }
+
+      const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug, preferFewest);
+
+      if (matchedTab?.id) {
+        usedTabIds.add(matchedTab.id);
+        const restoredLock = {
+          ...lock,
+          tabId: matchedTab.id,
+          status: quietParkNow ? "paused_complete" : "watching",
+          quietHoursPaused: quietParkNow,
+          manualPaused: false,
+          lastReason: quietParkNow
+            ? "Quiet Hours active — parked after browser restart"
+            : "Auto-resumed after browser restart",
+          lastWatchTickAt: null,
+          streamStartedAt: Date.now(),
+          lastRefreshAt: lock.lastRefreshAt || Date.now(),
+        };
+        nextTabs[matchedTab.id] = restoredLock;
+        if (quietParkNow) {
+          await parkTabOnCategoryPage(matchedTab.id, restoredLock);
+        } else {
+          if (matchedTab.discarded) {
+            await chrome.tabs.reload(matchedTab.id).catch(() => {});
+          } else {
+            try {
+              await chrome.tabs.sendMessage(matchedTab.id, { type: "DROPGUARD_RECHECK_NOW" });
+            } catch {
+              await chrome.scripting
+                .executeScript({
+                  target: { tabId: matchedTab.id },
+                  files: ["drops_matcher.js", "content.js"],
+                })
+                .catch(() => {});
+            }
+          }
+          resumedGames.push(lock.gameName);
+        }
+        continue;
+      }
+
+      // Chrome did not restore this locked tab (e.g. startup opens New Tab) — reopen it automatically
+      try {
+        const created = await chrome.tabs.create({
+          url: quietParkNow ? directoryUrlForGame(lock.gameName, lock.categorySlug, false) : targetUrl,
+          active: false,
+        });
+        if (created?.id) {
+          usedTabIds.add(created.id);
+          nextTabs[created.id] = {
+            ...lock,
+            tabId: created.id,
+            channel: "",
+            status: quietParkNow ? "paused_complete" : "watching",
+            quietHoursPaused: quietParkNow,
+            manualPaused: false,
+            redirectCount: 0,
+            excludedChannels: [],
+            lastReason: quietParkNow
+              ? "Quiet Hours active — parked after browser restart"
+              : "Auto-resumed after browser restart",
+            lastWatchTickAt: null,
+            streamStartedAt: Date.now(),
+            lastRefreshAt: Date.now(),
+          };
+          if (!quietParkNow) {
+            resumedGames.push(lock.gameName);
+          }
+        }
+      } catch {
+        // Ignore tab creation failure if browser window is not ready
+      }
+    }
+
+    // Clear stale alarms for old pre-restart tab IDs before scheduling the active restored ones
+    const existingAlarms = await chrome.alarms.getAll().catch(() => []);
+    for (const al of existingAlarms) {
+      if (al.name.startsWith(REFRESH_ALARM_PREFIX) || al.name.startsWith(CHECKUP_ALARM_PREFIX)) {
+        const alTabId = al.name.startsWith(REFRESH_ALARM_PREFIX)
+          ? Number(al.name.slice(REFRESH_ALARM_PREFIX.length))
+          : Number(al.name.slice(CHECKUP_ALARM_PREFIX.length));
+        if (!nextTabs[alTabId]) {
+          await chrome.alarms.clear(al.name);
+        }
+      }
+    }
+
+    await chrome.storage.local.set({ [STORAGE_KEYS.TABS]: nextTabs });
+    await replaceStartupLockSnapshotFromTabs(nextTabs);
+
+    for (const [idStr, lock] of Object.entries(nextTabs)) {
+      const id = Number(idStr);
+      await scheduleAlarmsForTab(id, lock);
+      await applyTabGuardFlags(id, lock);
+    }
+
+    if (resumedGames.length > 0) {
+      await pushHistory({
+        kind: "resumed",
+        gameName: resumedGames.length === 1 ? resumedGames[0] : "DropGuard",
+        message: \`Auto-resumed \${resumedGames.join(", ")} after browser restart.\`,
+      });
+    }
+  } finally {
+    isRestoringStartupTabs = false;
+  }
+}
 
 chrome.runtime.onStartup.addListener(async () => {
+  const config = await getConfig();
+  const [existingSweep, existingUpdate] = await Promise.all([
+    chrome.alarms.get(INVENTORY_SWEEP_ALARM),
+    chrome.alarms.get(UPDATE_CHECK_ALARM),
+  ]);
+  if (!existingSweep) {
+    chrome.alarms.create(INVENTORY_SWEEP_ALARM, {
+      periodInMinutes: Math.max(MIN_INVENTORY_SWEEP_MIN, Number(config.claimSweepIntervalMin) || 5),
+    });
+  }
+  if (!existingUpdate) {
+    chrome.alarms.create(UPDATE_CHECK_ALARM, {
+      periodInMinutes: 1440,
+    });
+  }
+  await restoreLockedTabsOnStartup();
   await enforceGuardsOnAllLockedTabs();
   await injectIntoExistingTwitchTabs();
   await injectIntoExistingDashboardTabs();
   void checkForExtensionUpdates({ force: false, notify: true });
 });
 
-chrome.tabs.onRemoved.addListener(async (tabId) => {
+chrome.tabs.onReplaced.addListener(async (addedTabId, removedTabId) => {
+  const tabs = await getLockedTabs();
+  if (tabs[removedTabId]) {
+    const moved = { ...tabs[removedTabId], tabId: addedTabId };
+    delete tabs[removedTabId];
+    tabs[addedTabId] = moved;
+    await clearAlarmsForTab(removedTabId);
+    await saveLockedTabs(tabs);
+    await scheduleAlarmsForTab(addedTabId, moved);
+    await applyTabGuardFlags(addedTabId, moved);
+  }
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId, removeInfo) => {
   const tabs = await getLockedTabs();
   tabRedirectHistory.delete(tabId);
-  if (tabs[tabId]) {
+  const removedLock = tabs[tabId];
+  if (removedLock) {
     delete tabs[tabId];
-    await saveLockedTabs(tabs);
+    await chrome.storage.local.set({ [STORAGE_KEYS.TABS]: tabs });
     await clearAlarmsForTab(tabId);
+
+    if (removeInfo?.isWindowClosing) {
+      // Preserve lock snapshot when closing browser/window so auto-resume can restore it on next launch
+      await upsertStartupLockSnapshots([removedLock]);
+      try {
+        const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+        const hasOtherWindow = wins.some((w) => w.id !== removeInfo.windowId);
+        if (hasOtherWindow) {
+          // If user closed only a secondary window and kept browsing, drop its snapshot after 10s
+          setTimeout(() => {
+            void removeStartupLockSnapshot(removedLock);
+          }, 10000);
+        }
+      } catch {
+        // Ignore window query failure during browser exit
+      }
+    } else {
+      await removeStartupLockSnapshot(removedLock);
+    }
   }
 });
 
@@ -1538,8 +1881,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "DROPGUARD_UNLOCK_TAB") {
       const targetTabId = message.tabId ?? tabId;
       const tabs = await getLockedTabs();
+      const removedLock = tabs[targetTabId];
       delete tabs[targetTabId];
       await saveLockedTabs(tabs);
+      await removeStartupLockSnapshot(removedLock);
       await clearAlarmsForTab(targetTabId);
       await releaseTabGuardFlags(targetTabId);
       if (targetTabId) {
@@ -2756,16 +3101,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "DROPGUARD_BRIDGE_CLOSE_TAB") {
       const targetTabId = Number(message.tabId);
       if (targetTabId) {
+        const tabs = await getLockedTabs();
+        const removedLock = tabs[targetTabId];
+        if (removedLock) {
+          delete tabs[targetTabId];
+          await saveLockedTabs(tabs);
+          await removeStartupLockSnapshot(removedLock);
+          await clearAlarmsForTab(targetTabId);
+        }
         try {
           await chrome.tabs.remove(targetTabId);
         } catch {
           // Tab may already be closed
-        }
-        const tabs = await getLockedTabs();
-        if (tabs[targetTabId]) {
-          delete tabs[targetTabId];
-          await saveLockedTabs(tabs);
-          await clearAlarmsForTab(targetTabId);
         }
       }
       const snapshot = await buildDashboardSnapshot();
@@ -2945,6 +3292,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     unloadParkedTabs: ${config.unloadParkedTabs !== false},
     unloadIdleInventoryTab: ${config.unloadIdleInventoryTab !== false},
     liteStreamMode: ${config.liteStreamMode !== false},
+    autoResumeOnStartup: ${config.autoResumeOnStartup !== false},
   };
   const LITE_STYLE_ID = "dropguard-lite-style";
   let liteChatCollapseAttemptedForChannel = "";
@@ -6084,6 +6432,7 @@ render();
     <label class="check"><input id="unloadParkedTabs" type="checkbox" /> Unload (discard) parked background tabs to free RAM immediately</label>
     <label class="check"><input id="unloadIdleInventoryTab" type="checkbox" /> Unload idle Inventory tab between sweeps to save memory</label>
     <label class="check"><input id="liteStreamMode" type="checkbox" /> Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points &amp; @mentions are off)</label>
+    <label class="check"><input id="autoResumeOnStartup" type="checkbox" /> Auto-resume locked tabs when restarting the browser (remaps restored tabs or reopens active streams)</label>
     <div style="margin-top:16px;padding-top:14px;border-top:1px solid #232b3a;">
       <label class="check"><input id="expirationAlerts" type="checkbox" /> Alert once when open drops are ending soon</label>
       <label class="check"><input id="prioritizeExpiring" type="checkbox" /> Prioritize expiring campaigns in the rotation queue</label>
@@ -6196,6 +6545,7 @@ async function load() {
   document.getElementById("unloadParkedTabs").checked = cfg.unloadParkedTabs !== false;
   document.getElementById("unloadIdleInventoryTab").checked = cfg.unloadIdleInventoryTab !== false;
   document.getElementById("liteStreamMode").checked = cfg.liteStreamMode !== false;
+  document.getElementById("autoResumeOnStartup").checked = cfg.autoResumeOnStartup !== false;
   document.getElementById("prefer160pFewest").checked = cfg.prefer160pFewestViewers !== false;
   document.getElementById("affiliatesOnlyLowest").checked = cfg.affiliatesOnlyLowestViewers !== false;
   document.getElementById("expirationAlerts").checked = cfg.expirationAlertsEnabled !== false;
@@ -6246,7 +6596,7 @@ function renderOptionsUpdateStatus(st) {
     }
     return;
   }
-  el.textContent = "Up to date (v" + (st.currentVersion || "1.5.0") + ").";
+  el.textContent = "Up to date (v" + (st.currentVersion || "1.5.1") + ").";
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
@@ -6298,6 +6648,7 @@ document.getElementById("save-btn").addEventListener("click", async () => {
     unloadParkedTabs: document.getElementById("unloadParkedTabs").checked,
     unloadIdleInventoryTab: document.getElementById("unloadIdleInventoryTab").checked,
     liteStreamMode: document.getElementById("liteStreamMode").checked,
+    autoResumeOnStartup: document.getElementById("autoResumeOnStartup").checked,
     prefer160pFewestViewers: document.getElementById("prefer160pFewest").checked,
     affiliatesOnlyLowestViewers: document.getElementById("affiliatesOnlyLowest").checked,
     expirationAlertsEnabled: document.getElementById("expirationAlerts").checked,
@@ -6358,7 +6709,7 @@ document.getElementById("checkUpdatesBtn").addEventListener("click", async () =>
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.5.0 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.5.1 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
@@ -6494,7 +6845,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.5.0";
+      let version = "1.5.1";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -6570,7 +6921,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.5.0",
+    version: chrome.runtime.getManifest().version || "1.5.1",
   });
 })();
 `,
@@ -6592,7 +6943,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.5.0</span>
+          <span id="ext-version" class="brand-ver">v1.5.1</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -6881,6 +7232,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
                 <label class="check"><input id="cfg-unload-parked" type="checkbox" /> <span>Unload (discard) parked background tabs to free RAM immediately</span></label>
                 <label class="check"><input id="cfg-unload-inventory" type="checkbox" /> <span>Unload idle Inventory tab between sweeps to save memory</span></label>
                 <label class="check"><input id="cfg-lite-mode" type="checkbox" /> <span>Lite Stream Mode on locked tabs (hide heavy panels/animations; collapses chat if Points &amp; @mentions are off)</span></label>
+                <label class="check"><input id="cfg-auto-resume" type="checkbox" /> <span>Auto-resume locked tabs when restarting the browser (remaps restored tabs or reopens active streams)</span></label>
               </div>
             </form>
 
@@ -7466,6 +7818,7 @@ html, body {
     document.getElementById("cfg-unload-parked").checked = cfg.unloadParkedTabs !== false;
     document.getElementById("cfg-unload-inventory").checked = cfg.unloadIdleInventoryTab !== false;
     document.getElementById("cfg-lite-mode").checked = cfg.liteStreamMode !== false;
+    document.getElementById("cfg-auto-resume").checked = cfg.autoResumeOnStartup !== false;
     document.getElementById("cfg-expiration-enabled").checked = cfg.expirationAlertsEnabled !== false;
     document.getElementById("cfg-prioritize-expiring").checked = cfg.prioritizeExpiringCampaigns !== false;
     document.getElementById("cfg-expiration-hours").value = String(cfg.expirationAlertHours || 12);
@@ -7944,13 +8297,13 @@ html, body {
           "Update available: v" +
           updateState.latestVersion +
           " (installed v" +
-          (updateState.currentVersion || "1.5.0") +
+          (updateState.currentVersion || "1.5.1") +
           ") — checked " +
           formatRelative(updateState.checkedAt);
       } else {
         statusHint.textContent =
           "Up to date (v" +
-          (updateState.currentVersion || "1.5.0") +
+          (updateState.currentVersion || "1.5.1") +
           ") · checked " +
           formatRelative(updateState.checkedAt);
       }
@@ -7973,7 +8326,7 @@ html, body {
         "DropGuard v" +
           updateState.latestVersion +
           " is available on GitHub (installed: v" +
-          (updateState.currentVersion || "1.5.0") +
+          (updateState.currentVersion || "1.5.1") +
           ")"
       )
     );
@@ -8010,7 +8363,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.5.0");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.5.1");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
@@ -8053,7 +8406,7 @@ html, body {
     } else if (st.status === "update_available") {
       showToast("DropGuard v" + st.latestVersion + " is available!");
     } else {
-      showToast("DropGuard v" + (st.currentVersion || "1.5.0") + " is up to date.");
+      showToast("DropGuard v" + (st.currentVersion || "1.5.1") + " is up to date.");
     }
   }
   document.getElementById("check-updates-btn").addEventListener("click", triggerUpdateCheck);
@@ -8182,6 +8535,7 @@ html, body {
       unloadParkedTabs: document.getElementById("cfg-unload-parked").checked,
       unloadIdleInventoryTab: document.getElementById("cfg-unload-inventory").checked,
       liteStreamMode: document.getElementById("cfg-lite-mode").checked,
+      autoResumeOnStartup: document.getElementById("cfg-auto-resume").checked,
       expirationAlertsEnabled: document.getElementById("cfg-expiration-enabled").checked,
       prioritizeExpiringCampaigns: document.getElementById("cfg-prioritize-expiring").checked,
       expirationAlertHours: Math.max(1, Math.min(72, Number(document.getElementById("cfg-expiration-hours").value) || 12)),
