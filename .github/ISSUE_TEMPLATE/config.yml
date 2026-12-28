@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Changelog & Release Notes
+    url: https://github.com/Amelek13/DropGuard/blob/main/CHANGELOG.md
+    about: Check recent fixes and release notes before reporting a bug.
+  - name: Support DropGuard
+    url: https://github.com/Amelek13/DropGuard/blob/main/SUPPORT.md
+    about: Support ongoing maintenance and development.

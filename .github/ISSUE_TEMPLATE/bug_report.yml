@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report broken Drops detection, claiming issues, stall detection, or extension bugs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill out the details below so it can be reproduced quickly.
+  - type: input
+    id: extension-version
+    attributes:
+      label: DropGuard version
+      description: Found in popup/dashboard header or chrome://extensions
+      placeholder: "v1.5.0"
+    validations:
+      required: true
+  - type: input
+    id: chrome-version
+    attributes:
+      label: Browser & version
+      placeholder: "Chrome 132 (Windows 11)"
+    validations:
+      required: true
+  - type: input
+    id: twitch-locale
+    attributes:
+      label: Twitch display language
+      description: Language your Twitch interface is set to (helps debug localized DOM tags/text)
+      placeholder: "English / Svenska / Deutsch / etc."
+    validations:
+      required: true
+  - type: dropdown
+    id: page-area
+    attributes:
+      label: Where did this happen?
+      options:
+        - Live channel stream
+        - Category directory (?filter=drops)
+        - Twitch Drops Inventory (/drops/inventory)
+        - Twitch Drops Campaigns (/drops/campaigns)
+        - Extension Popup / Options / Built-in Dashboard
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. what you expected?
+      description: Describe the issue and steps to reproduce it.
+    validations:
+      required: true

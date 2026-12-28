@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest an improvement, localization addition, or new DropGuard feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Note: DropGuard stays 100% local in Chrome with zero direct Twitch API/GQL fetches and respects strict cooldown minimums.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature idea
+      description: Clearly describe what you would like DropGuard to do.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why would this help?
+      description: Describe the problem or workflow this improves.
+    validations:
+      required: true

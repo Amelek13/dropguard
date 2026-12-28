@@ -80,6 +80,10 @@ See [ROADMAP.md](./ROADMAP.md) for planned features and [CHANGELOG.md](./CHANGEL
 
 DropGuard is 100% free and open source with zero ads or tracking. If it saves you time farming Twitch Drops, you can support ongoing development on the [Support page](./SUPPORT.md).
 
+## Disclaimer
+
+DropGuard is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Twitch Interactive, Inc.
+
 ## License
 
 Released under the [MIT License](./LICENSE) — Copyright © 2026 Amelek13.
