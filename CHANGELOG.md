@@ -2,6 +2,15 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.5.3
+
+- **Fixed Ready Drops Staying Unclicked on Inventory**:
+  - **Unique reward-card & game identity resolution**: Walks cleanly from each Claim button to its leaf reward tile and enclosing game category link so unrelated rewards no longer collide on `"unknown-game::twitch-drop"` and permanently lock future drops after a single claim or timeout.
+  - **Scoped section & card checks**: `isElementInsideNonClaimableSection()` now scopes to true enclosing/top-level section headings instead of letting an earlier campaign's `"Claimed"` or `"Ended"` heading block Claim buttons below it, and stops sibling `< 100%` progress text or campaign-end notices from rejecting active Claim buttons.
+  - **Background-safe visibility & broadened Claim matching**: Replaces `offsetParent === null` checks with CSS visibility inspection (`display: none` / `visibility: hidden` / `hidden`), expands Claim button label matching across Twitch languages and `data-a-target` / `data-test-selector` Claim attributes, and supports localized `/[lang]/drops/inventory` URLs and SPA route transitions.
+  - **Sleeping Inventory tab wake-up & live DOM observer**: Tracks woken or discarded `/drops/inventory` tabs through `tabs.onUpdated`, attaches a debounced `MutationObserver` for newly rendered Claim buttons, prevents premature tab discarding during hydration or active claims, and keeps automatic new-tab creation opt-in.
+  - **Wall-clock confirmation & self-healing Claim Ledger**: Polls claim confirmation on real elapsed wall-clock time (`~12s`) for background-throttled tabs, automatically recovers transient confirmation timeouts after 15 minutes, and performs a one-time v1.5.3 ledger cleanup of legacy generic fallback keys and stale prior unclaimable blocks.
+
 ## v1.5.2
 
 - **Fixed False "No Active Drops" & Premature Completion Pauses**:

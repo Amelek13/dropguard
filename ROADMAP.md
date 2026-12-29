@@ -2,6 +2,10 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.5.3
+
+- **Reliable Drop Claiming & Inventory Recovery**: Fixes leaf reward-card and game-link resolution (eliminating generic key collisions), scopes section/card checks so earlier `"Claimed"` headings or sibling `< 100%` items never block ready Claim buttons, broadens multi-language and background-safe Claim detection, wakes sleeping `/drops/inventory` tabs reliably with a live DOM observer (while keeping auto-open opt-in), and migrates/recovers stale Claim Ledger locks cleanly.
+
 ## Completed in v1.5.2
 
 - **False Pause & Hydration Fix**: Prevents active Drops tabs from falsely pausing when a newly started game hasn't appeared in Inventory yet, while `/drops/inventory` or `?filter=drops` background tabs are still hydrating, or when `/drops/campaigns` has collapsed accordions.

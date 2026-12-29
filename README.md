@@ -2,7 +2,7 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.5.2)
+## Features (v1.5.3)
 
 - **Auto-Resume Locked Tabs on Browser Restart**: Preserves active locked tabs across browser restarts (optional in Settings, enabled by default). Automatically remaps Chrome's restored/discarded tabs to their new tab IDs or reopens missing active locked streams while respecting manual pauses and Quiet Hours.
 - **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default `Amelek13/DropGuard`), displays an update banner in the popup, built-in dashboard, and studio live view with direct `.zip` download & release links, and sends one desktop notification per new release (respecting Quiet Hours).
@@ -18,9 +18,9 @@ Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3)
 - **Built-In Live Dashboard**: Runs locally inside Chrome (`dashboard.html`) with zero external hosting needed — control locked/unlocked tabs, view scanned Twitch inventory campaigns, inspect the Claim Protection Log, follow live activity, and sync settings immediately.
 - **Protected Auto-Claiming**:
   - **Claim Lock** prevents simultaneous claim attempts on the same reward across tabs.
-  - **30-second Cooldown** per reward after any attempt.
-  - **Confirmation check** verifies Twitch updated the reward's status before recording it as claimed or notifying you.
-  - **Skips old/unclaimable/missed drops** (expired, ended, missed, disabled, link-required, or repeated failed confirmations).
+  - **30-second Cooldown** per reward after any attempt, with automatic recovery for transient confirmation timeouts and accurate per-reward identity keys.
+  - **Wall-clock confirmation check** verifies Twitch updated the reward's status even in throttled background tabs before recording it as claimed or notifying you.
+  - **Sleeping Inventory wake-up & live DOM observer** detects ready Claim buttons across languages, wakes discarded Inventory tabs reliably on `tabs.onUpdated`, and never blocks active Claim buttons behind sibling cards or prior `"Claimed"` headings.
   - **Skips Subscription / Gift-Sub campaigns** ("Support a Streamer" paid campaigns) so DropGuard only tracks free watch-time drops.
 - **Smart Stall Detection**: Detects frozen `<video>` playback (`currentTime` not advancing) and Twitch player error overlays on locked tabs, gently nudging/retrying first and switching channels via the rate-limited cooldown only when playback stays stuck.
 - **Single Inventory Tab**: Reuses one `/drops/inventory` tab instead of repeatedly opening new tabs. **Auto-open Inventory tab if closed** defaults to off (with a 30-minute cooldown if enabled).
