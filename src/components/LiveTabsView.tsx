@@ -28,6 +28,8 @@ interface LiveTabsViewProps {
   onCloseTab: (tabId: number) => void;
   onResumeTab: (tabId: number) => void;
   onPauseTab: (tabId: number) => void;
+  onPauseAll?: () => void;
+  onResumeAll?: () => void;
   onSkipStream: (tabId: number, channel?: string) => void;
   onRefreshTab: (tabId: number) => void;
   onFocusTab: (tabId: number) => void;
@@ -78,6 +80,8 @@ export function LiveTabsView({
   onCloseTab,
   onResumeTab,
   onPauseTab,
+  onPauseAll,
+  onResumeAll,
   onSkipStream,
   onRefreshTab,
   onFocusTab,
@@ -226,9 +230,34 @@ export function LiveTabsView({
         <div className="xl:col-span-2 space-y-6">
           {/* Locked tabs */}
           <div className="space-y-4">
-            <h3 className="text-sm font-semibold text-[#f1f5f9]">
-              Locked game tabs <span className="text-[#64748b] font-mono tabular-nums">({lockedList.length})</span>
-            </h3>
+            <div className="flex items-center justify-between gap-3">
+              <h3 className="text-sm font-semibold text-[#f1f5f9]">
+                Locked game tabs <span className="text-[#64748b] font-mono tabular-nums">({lockedList.length})</span>
+              </h3>
+              {lockedList.length > 0 && (onPauseAll || onResumeAll) && (
+                watchingCount > 0 ? (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'pause-all'}
+                    onClick={() => onPauseAll?.()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#232b3a] hover:bg-[#1a2130] disabled:opacity-50 text-[#f1f5f9] text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <Pause className="h-3.5 w-3.5 text-[#94a3b8]" />
+                    Pause All
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'resume-all'}
+                    onClick={() => onResumeAll?.()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#7c3aed] hover:bg-[#6d28d9] disabled:opacity-50 text-white text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Resume All
+                  </button>
+                )
+              )}
+            </div>
 
             {lockedList.length === 0 ? (
               <div className="border border-[#232b3a] rounded-xl bg-[#131822] p-8 text-center">
@@ -265,6 +294,12 @@ export function LiveTabsView({
                             <>
                               <span className="text-[#323d52]">·</span>
                               <span className="text-[#94a3b8]">Awake</span>
+                            </>
+                          )}
+                          {tab.autoplayBlocked && (
+                            <>
+                              <span className="text-[#323d52]">·</span>
+                              <span className="text-[#d97706] font-medium">Autoplay blocked</span>
                             </>
                           )}
                         </div>

@@ -469,6 +469,10 @@ export function SettingsInstallView({
                 key: 'autoResumeOnStartup' as const,
                 label: 'Auto-resume locked tabs when restarting the browser (remaps restored tabs or reopens active streams)',
               },
+              {
+                key: 'backgroundAutoplayGuard' as const,
+                label: 'Background Autoplay Guard (muted fallback & one-time alert if Chrome blocks startup playback)',
+              },
             ].map((toggle) => (
               <label
                 key={toggle.key}

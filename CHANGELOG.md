@@ -2,6 +2,19 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.6.0
+
+- **Fixed Queue Opening Games Without Active Drops (e.g., War Thunder)**:
+  - **Queue eligibility & no-drops cache**: `advanceGameRotationQueue` now checks `dropguard_no_drops_cache` (TTL matching at least the checkup interval, minimum 60m) and allows verified `/drops/campaigns` accordion parsing (`openGames.length >= 5`) to skip queued games that have no active campaign before launching a tab.
+  - **Auto-close empty queue-opened tabs**: Tracks queue-opened tabs (`openedByQueue`) and automatically closes them if `?filter=drops`, `/drops/campaigns`, or the 8-minute no-progress watchdog confirms no active drops exist, immediately advancing the queue to the next eligible game.
+  - **Faster directory verification & offline filtering**: Excludes explicit offline channel cards from directory candidates and tightens empty-grid verification wait times (`22s` hidden / `14s` visible) so empty categories don't linger idle.
+- **Extension Toolbar Badge & "Pause All / Resume All"**:
+  - **Live toolbar badge**: Displays the active watching tab count (`#7c3aed`), `Zz` during Quiet Hours (`#475569`), or `!` / `<n>!` (`#d97706`) when unlinked accounts, expiring campaigns, or autoplay-blocked tabs need attention.
+  - **One-click Pause All / Resume All**: Added `Pause All` / `Resume All` controls across the extension popup, built-in `dashboard.html`, and the studio live view (`DROPGUARD_PAUSE_ALL` / `DROPGUARD_RESUME_ALL`), respecting manual pause states and updating the badge immediately.
+- **Background Autoplay Guard**:
+  - **Safe playback fallback & alerts**: Detects when Chrome blocks unmuted (`1%` volume) `<video>` autoplay in background or startup tabs, switches cleanly to muted playback + a single-shot Twitch play-button fallback (`[data-a-target="player-play-pause-button"]`), sends one clickable browser notification (`Autoplay blocked`) + sets the toolbar badge `!` if still paused, and clears automatically once playback starts or you click the tab.
+  - **Configurable setting**: Added the `Background Autoplay Guard` toggle (enabled by default) in Settings, Options, and the built-in dashboard.
+
 ## v1.5.3
 
 - **Fixed Ready Drops Staying Unclicked on Inventory**:

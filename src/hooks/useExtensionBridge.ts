@@ -181,6 +181,16 @@ export function useExtensionBridge() {
     [runAction]
   );
 
+  const pauseAllTabs = useCallback(
+    () => runAction('pause-all', 'PAUSE_ALL'),
+    [runAction]
+  );
+
+  const resumeAllTabs = useCallback(
+    () => runAction('resume-all', 'RESUME_ALL'),
+    [runAction]
+  );
+
   const skipStream = useCallback(
     (tabId: number, channel?: string) =>
       runAction(`skip-${tabId}`, 'SKIP_STREAM', { tabId, channel }),
@@ -248,6 +258,8 @@ export function useExtensionBridge() {
     closeTab,
     resumeTab,
     pauseTab,
+    pauseAllTabs,
+    resumeAllTabs,
     skipStream,
     refreshTab,
     focusTab,

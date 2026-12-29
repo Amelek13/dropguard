@@ -126,6 +126,7 @@ export interface ExtensionConfig {
   updateCheckEnabled: boolean;
   updateCheckRepo: string;
   updateNotifyDesktop: boolean;
+  backgroundAutoplayGuard: boolean;
 }
 
 export interface ExtensionFileSpec {
@@ -146,6 +147,9 @@ export interface LiveLockedTab {
   manualPaused?: boolean;
   manualUnpaused?: boolean;
   quietHoursPaused?: boolean;
+  openedByQueue?: boolean;
+  autoplayBlocked?: boolean;
+  autoplayMutedFallback?: boolean;
   lastReason: string;
   lastRefreshAt: number | null;
   lastCheckupAt: number | null;

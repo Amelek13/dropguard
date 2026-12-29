@@ -2,6 +2,12 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.6.0
+
+- **Extension Toolbar Badge & "Pause All / Resume All"**: Shows a live badge count on the DropGuard toolbar icon (active tabs, `Zz` during Quiet Hours, or `!` when an unlinked account, expiring drop, or autoplay-blocked tab needs attention), plus a one-click **Pause All / Resume All** toggle in the popup, built-in dashboard, and studio live view.
+- **Background Autoplay Guard**: Detects when Chrome's autoplay policy blocks unmuted (`1%` volume) `<video>` playback in background/reopened startup tabs, applies a muted-playback + Twitch play-button fallback, alerts once with a clickable tab notification if playback remains blocked, and clears automatically once video starts.
+- **Queue Empty-Game Auto-Skip & Cache**: Prevents the Automatic Game Rotation Queue from launching tabs for games without active Drops campaigns, reads `/drops/campaigns` accordion titles even when some accordions are collapsed, caches empty games, and auto-closes speculative queue-opened tabs when confirmed empty.
+
 ## Completed in v1.5.3
 
 - **Reliable Drop Claiming & Inventory Recovery**: Fixes leaf reward-card and game-link resolution (eliminating generic key collisions), scopes section/card checks so earlier `"Claimed"` headings or sibling `< 100%` items never block ready Claim buttons, broadens multi-language and background-safe Claim detection, wakes sleeping `/drops/inventory` tabs reliably with a live DOM observer (while keeping auto-open opt-in), and migrates/recovers stale Claim Ledger locks cleanly.
@@ -52,8 +58,6 @@ Planned improvements for **DropGuard for Twitch**, keeping everything local, lig
 
 ## Planned
 
-- **Extension Toolbar Badge & "Pause All / Resume All"**: Show a live badge count on the DropGuard toolbar icon (active tabs, `Zz` during Quiet Hours, or `!` when an unlinked account or expiring drop needs attention), plus a one-click **Pause All / Resume All** toggle in the popup and dashboard.
-- **Background Autoplay Guard**: Detect when Chrome's autoplay policy blocks an unmuted `<video>` (`1%` volume) inside newly reopened background tabs on startup and apply a Chrome-safe playback fallback or one-time alert so tabs don't stall at `0%` progress.
 - **One-Click "Lock / Queue Discovered Campaigns"**: Add **Lock Tab** and **Add to Queue** buttons directly next to active campaigns scanned from `/drops/campaigns` and `/drops/inventory` inside the **Drops & Claims** view.
 - **Channel-Restricted Campaign Support**: Read participating creator links when `/drops/campaigns` is open and automatically prioritize eligible channels for campaigns limited to specific streamers.
 - **Auto-Close Finished Tabs Option**: Let users choose between parking completed tabs on the category page (low RAM) or automatically closing them once all claimable drops are claimed.
