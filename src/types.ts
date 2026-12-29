@@ -127,6 +127,7 @@ export interface ExtensionConfig {
   updateCheckRepo: string;
   updateNotifyDesktop: boolean;
   backgroundAutoplayGuard: boolean;
+  autoCloseFinishedTabs: boolean;
 }
 
 export interface ExtensionFileSpec {
@@ -197,6 +198,16 @@ export interface LiveInventoryExpiring {
 export interface LiveInventoryLinkRequired {
   gameName: string;
   dropName: string;
+  linkUrl?: string;
+}
+
+export interface LiveDiscoveredCampaign {
+  gameName: string;
+  categorySlug: string;
+  allowedChannels?: string[];
+  isRestricted?: boolean;
+  expiresAt?: number | null;
+  expiresLabel?: string;
 }
 
 export interface LiveClaimLedgerEntry {
@@ -260,6 +271,12 @@ export interface LiveExtensionSnapshot {
     linkRequired: LiveInventoryLinkRequired[];
     byGame: LiveInventoryGame[];
     expiringSoon?: LiveInventoryExpiring[];
+  };
+  campaigns?: {
+    scannedAt: number;
+    parsed: boolean;
+    hasCollapsedAccordions?: boolean;
+    openGames: LiveDiscoveredCampaign[];
   };
   claimLedger: Record<string, LiveClaimLedgerEntry>;
   history: LiveHistoryEntry[];

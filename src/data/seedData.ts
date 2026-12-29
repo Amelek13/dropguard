@@ -49,6 +49,7 @@ export const DEFAULT_CONFIG: ExtensionConfig = {
   updateCheckRepo: 'Amelek13/DropGuard',
   updateNotifyDesktop: true,
   backgroundAutoplayGuard: true,
+  autoCloseFinishedTabs: false,
 };
 
 export const MIN_REFRESH_INTERVAL_MIN = 20;

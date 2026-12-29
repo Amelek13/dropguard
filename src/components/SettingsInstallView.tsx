@@ -423,6 +423,10 @@ export function SettingsInstallView({
                 label: 'Pause stream once all claimable drops are collected',
               },
               {
+                key: 'autoCloseFinishedTabs' as const,
+                label: 'Auto-close finished tabs once all claimable drops are claimed (instead of parking on the category page)',
+              },
+              {
                 key: 'notifyOnceForUnlinked' as const,
                 label: 'Notify once per drop when game account linking is required',
               },

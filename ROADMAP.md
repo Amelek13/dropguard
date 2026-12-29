@@ -2,6 +2,13 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.6.4
+
+- **One-Click "Lock / Queue Discovered Campaigns"**: Lock tabs or toggle **+ Queue / Queued ✓** directly next to scanned Inventory and `/drops/campaigns` open campaigns inside the **Drops & Claims** view, with a one-click **Scan /drops/campaigns** button.
+- **Channel-Restricted Campaign Support**: Reads participating creator links when `/drops/campaigns` is open and automatically prioritizes eligible creators in category directories and on the in-page banner.
+- **Auto-Close Finished Tabs Option**: Choose between parking completed tabs on the category page (low RAM) or automatically closing finished tabs once all claimable drops are claimed.
+- **Direct "Link Account" Shortcut**: Captures the game account-linking prompt URL for unlinked rewards in Inventory and surfaces clickable link buttons inside the dashboard and studio live view.
+
 ## Completed in v1.6.0
 
 - **Extension Toolbar Badge & "Pause All / Resume All"**: Shows a live badge count on the DropGuard toolbar icon (active tabs, `Zz` during Quiet Hours, or `!` when an unlinked account, expiring drop, or autoplay-blocked tab needs attention), plus a one-click **Pause All / Resume All** toggle in the popup, built-in dashboard, and studio live view.
@@ -58,9 +65,6 @@ Planned improvements for **DropGuard for Twitch**, keeping everything local, lig
 
 ## Planned
 
-- **One-Click "Lock / Queue Discovered Campaigns"**: Add **Lock Tab** and **Add to Queue** buttons directly next to active campaigns scanned from `/drops/campaigns` and `/drops/inventory` inside the **Drops & Claims** view.
-- **Channel-Restricted Campaign Support**: Read participating creator links when `/drops/campaigns` is open and automatically prioritize eligible channels for campaigns limited to specific streamers.
-- **Auto-Close Finished Tabs Option**: Let users choose between parking completed tabs on the category page (low RAM) or automatically closing them once all claimable drops are claimed.
-- **Direct "Link Account" Shortcut**: Capture the game account-linking prompt URL for unlinked rewards in Inventory and surface a direct link button inside the dashboard.
+All previously planned v1.6 items are now completed! Future enhancements will stay lightweight, local, and respectful of Twitch rate limits.
 
 If this extension gets recognised enough, i might upload it to Chrome Web Store and make future updates automatic.

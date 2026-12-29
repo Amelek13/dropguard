@@ -2,6 +2,19 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.6.4
+
+- **One-Click "Lock / Queue Discovered Campaigns"**:
+  - **Discovered open campaigns panel**: Exposes `/drops/campaigns` open campaigns (with creator eligibility badges and end timers) in the live snapshot and renders them directly inside **Drops & Claims** in both `dashboard.html` and the studio live view alongside a **Scan /drops/campaigns** button.
+  - **+ Queue / + Lock tab buttons**: Added instant **+ Queue / Queued ✓** (`DROPGUARD_BRIDGE_ADD_TO_QUEUE`) and **+ Lock tab** actions next to both Inventory and Discovered campaigns.
+- **Channel-Restricted Campaign Support**:
+  - **Participating creator extraction**: Parses creator channel links from `/drops/campaigns` campaign cards (`allowedChannels`), preserves unrestricted games accurately when multiple campaigns exist, and passes eligible creators to locked tabs.
+  - **Eligible streamer prioritization**: `handleDirectoryPage` prioritizes live eligible campaign creators ahead of general channels and displays `· ★ Campaign creator` on the in-page status banner.
+- **Auto-Close Finished Tabs Option (`autoCloseFinishedTabs`)**:
+  - **Park or close choice**: Added an opt-in setting in Studio Settings, Extension Options, and Dashboard Settings to automatically close finished tabs (and advance the rotation queue immediately) once all claimable drops are claimed instead of parking on the category page.
+- **Direct "Link Account" Shortcut**:
+  - **Clickable unlinked reward shortcut**: Captures validated `https://` account-linking URLs (preferring direct publisher links, falling back to `twitch.tv/settings/connections`) from unlinked Inventory cards and displays **Link account ↗** / **Connections ↗** buttons in both dashboards.
+
 ## v1.6.0
 
 - **Fixed Queue Opening Games Without Active Drops (e.g., War Thunder)**:

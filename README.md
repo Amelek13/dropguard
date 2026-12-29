@@ -2,8 +2,12 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.6.0)
+## Features (v1.6.4)
 
+- **One-Click "Lock / Queue Discovered Campaigns"**: Lock a tab or toggle **+ Queue / Queued ✓** right next to any campaign scanned from `/drops/inventory` or **Discovered open campaigns** (`/drops/campaigns`) inside both the built-in dashboard and studio live view, with a one-click **Scan /drops/campaigns** trigger.
+- **Channel-Restricted Campaign Support**: Reads participating creator links whenever `/drops/campaigns` is open, stores eligible channels per game, automatically filters/prioritizes eligible creators in category directories, and shows `· ★ Campaign creator` on the in-page banner.
+- **Auto-Close Finished Tabs Option**: Choose in Settings/Options/Dashboard between parking finished tabs on the lightweight category page (low RAM) or automatically closing finished tabs once all claimable drops are claimed, immediately advancing your rotation queue.
+- **Direct "Link Account" Shortcut**: Captures game account-linking URLs directly from `/drops/inventory` (with Twitch Connections fallback) and displays a clickable **Link account ↗** button under **Account linking needed** in both dashboards.
 - **Extension Toolbar Badge & "Pause All / Resume All"**: Live toolbar badge on the DropGuard icon showing active tab count, `Zz` during Quiet Hours, or `!` / `<n>!` when unlinked drops, expiring campaigns, or autoplay-blocked tabs need attention, plus a one-click **Pause All / Resume All** toggle across the popup, built-in dashboard, and studio live view.
 - **Background Autoplay Guard**: Detects when Chrome blocks unmuted (`1%` volume) `<video>` playback in background or newly reopened startup tabs, applies a safe muted-playback and Twitch play-button fallback, sends a one-time clickable notification if Chrome still blocks playback, and clears the alert automatically once video plays or you interact with the tab.
 

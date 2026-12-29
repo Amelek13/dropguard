@@ -233,6 +233,17 @@ export function useExtensionBridge() {
     [runAction]
   );
 
+  const addToQueue = useCallback(
+    (gameName: string, remove = false) =>
+      runAction(`queue-${gameName}`, 'ADD_TO_QUEUE', { gameName, remove }),
+    [runAction]
+  );
+
+  const scanCampaigns = useCallback(
+    () => runAction('scan-campaigns', 'SCAN_CAMPAIGNS'),
+    [runAction]
+  );
+
   const checkUpdates = useCallback(
     () => runAction('check-updates', 'CHECK_UPDATES'),
     [runAction]
@@ -268,6 +279,8 @@ export function useExtensionBridge() {
     updateConfig,
     clearHistory,
     runRotation,
+    addToQueue,
+    scanCampaigns,
     checkUpdates,
   };
 }

@@ -7,7 +7,9 @@ interface LiveDropsViewProps {
   snapshot: LiveExtensionSnapshot;
   busyAction: string;
   onScanInventory: () => void;
+  onScanCampaigns: () => void;
   onOpenLockedTab: (gameName: string, focus?: boolean) => void;
+  onToggleQueueGame: (gameName: string, remove?: boolean) => void;
 }
 
 type LedgerFilter = 'all' | 'claimed' | 'cooldown' | 'unclaimable';
@@ -66,11 +68,19 @@ export function LiveDropsView({
   snapshot,
   busyAction,
   onScanInventory,
+  onScanCampaigns,
   onOpenLockedTab,
+  onToggleQueueGame,
 }: LiveDropsViewProps) {
   const [ledgerFilter, setLedgerFilter] = useState<LedgerFilter>('all');
 
   const games = snapshot.inventory?.byGame || [];
+  const discoveredCampaigns = snapshot.campaigns?.openGames || [];
+  const queueNormSet = useMemo(() => {
+    const normalize = (v: string) => v.toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    return new Set((snapshot.config?.gameRotationQueue || []).map((g) => normalize(g)).filter(Boolean));
+  }, [snapshot.config?.gameRotationQueue]);
+  const lockedTabsList = useMemo(() => Object.values(snapshot.lockedTabs || {}), [snapshot.lockedTabs]);
   const linkRequiredList = snapshot.inventory?.linkRequired || [];
   const thresholdHours = Math.max(1, Math.min(72, Number(snapshot.config?.expirationAlertHours) || 12));
   const thresholdMs = thresholdHours * 3600000;
@@ -306,16 +316,132 @@ export function LiveDropsView({
                       {formatTimeLeft(g.expiresAt, g.expiresLabel)}
                     </td>
                     <td className="px-5 py-3.5 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onOpenLockedTab(g.gameName, false)}
-                        className="inline-flex items-center gap-1.5 text-xs font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        Lock tab
-                      </button>
+                      {(() => {
+                        const norm = g.gameName.toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+                        const inQueue = queueNormSet.has(norm);
+                        return (
+                          <div className="inline-flex items-center justify-end gap-3">
+                            <button
+                              type="button"
+                              onClick={() => onToggleQueueGame(g.gameName, inQueue)}
+                              className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer ${
+                                inQueue ? 'text-[#16a34a] hover:text-[#4ade80]' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                              }`}
+                            >
+                              {inQueue ? 'Queued ✓' : '+ Queue'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenLockedTab(g.gameName, false)}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Lock tab
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </td>
                   </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Discovered Open Campaigns from /drops/campaigns */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-[#f1f5f9]">Discovered open campaigns</h3>
+            <p className="text-xs text-[#94a3b8] mt-0.5">
+              Parsed from Twitch /drops/campaigns · lock a tab or add to your rotation queue in one click.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onScanCampaigns}
+            disabled={busyAction === 'scan-campaigns'}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#323d52] bg-[#131822] hover:bg-[#1a2130] disabled:opacity-60 text-xs font-medium text-[#cbd5e1] self-start cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busyAction === 'scan-campaigns' ? 'animate-spin' : ''}`} />
+            Scan /drops/campaigns
+          </button>
+        </div>
+
+        {discoveredCampaigns.length === 0 ? (
+          <div className="border border-[#232b3a] rounded-xl bg-[#131822] p-6 text-center text-sm text-[#94a3b8]">
+            No campaigns discovered yet. Click <strong>Scan /drops/campaigns</strong> or open Twitch Drops Campaigns to list active games and channel-restricted creators.
+          </div>
+        ) : (
+          <div className="border border-[#232b3a] rounded-xl bg-[#131822] overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-[#232b3a] text-xs text-[#94a3b8]">
+                  <th className="px-5 py-3 font-medium">Game</th>
+                  <th className="px-5 py-3 font-medium">Eligible channels</th>
+                  <th className="px-5 py-3 font-medium text-right">Ends</th>
+                  <th className="px-5 py-3 font-medium text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#232b3a] text-sm">
+                {discoveredCampaigns.map((camp) => {
+                  const norm = camp.gameName.toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+                  const inQueue = queueNormSet.has(norm);
+                  const activeTab = lockedTabsList.find(
+                    (t) =>
+                      t.gameName.toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim() === norm
+                  );
+                  const allowed = Array.isArray(camp.allowedChannels) ? camp.allowedChannels : [];
+                  return (
+                    <tr key={camp.categorySlug || camp.gameName} className="hover:bg-[#1a2130]/50">
+                      <td className="px-5 py-3.5 font-medium text-[#f1f5f9]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span>{camp.gameName}</span>
+                          {activeTab && (
+                            <span className="text-[11px] font-medium text-[#16a34a]">
+                              {activeTab.status === 'paused_complete' ? '· Parked' : '· Watching'}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-5 py-3.5 text-xs text-[#94a3b8] font-mono">
+                        {allowed.length > 0 ? (
+                          <span className="text-[#fbbf24]">
+                            Restricted ({allowed.length}): {allowed.slice(0, 3).join(', ')}
+                            {allowed.length > 3 ? ` +${allowed.length - 3}` : ''}
+                          </span>
+                        ) : (
+                          <span>Any DropsEnabled stream</span>
+                        )}
+                      </td>
+                      <td className="px-5 py-3.5 text-right font-mono tabular-nums text-xs text-[#94a3b8] whitespace-nowrap">
+                        {formatTimeLeft(camp.expiresAt, camp.expiresLabel)}
+                      </td>
+                      <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-3">
+                          <button
+                            type="button"
+                            onClick={() => onToggleQueueGame(camp.gameName, inQueue)}
+                            className={`inline-flex items-center gap-1 text-xs font-medium cursor-pointer ${
+                              inQueue ? 'text-[#16a34a] hover:text-[#4ade80]' : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                            }`}
+                          >
+                            {inQueue ? 'Queued ✓' : '+ Queue'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenLockedTab(camp.gameName, false)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-[#c4b5fd] hover:text-white cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Lock tab
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
                   );
                 })}
               </tbody>
@@ -363,15 +489,32 @@ export function LiveDropsView({
         <section className="space-y-3">
           <h3 className="text-sm font-semibold text-[#f1f5f9]">Account linking needed</h3>
           <div className="border border-[#d97706]/30 rounded-xl bg-[#d97706]/5 divide-y divide-[#232b3a]">
-            {linkRequiredList.map((item, idx) => (
-              <div key={`${item.gameName}-${idx}`} className="px-5 py-3.5 flex items-center gap-3">
-                <Link2Off className="h-4 w-4 text-[#d97706] shrink-0" />
-                <div className="text-sm text-[#e2e8f0]">
-                  <span className="font-medium">{item.gameName}</span>
-                  <span className="text-[#94a3b8]"> — {item.dropName} requires linking your Twitch account.</span>
+            {linkRequiredList.map((item, idx) => {
+              const safeUrl =
+                item.linkUrl && /^https:\/\//i.test(item.linkUrl)
+                  ? item.linkUrl
+                  : 'https://www.twitch.tv/settings/connections';
+              return (
+                <div key={`${item.gameName}-${idx}`} className="px-5 py-3.5 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <Link2Off className="h-4 w-4 text-[#d97706] shrink-0" />
+                    <div className="text-sm text-[#e2e8f0] truncate">
+                      <span className="font-medium">{item.gameName}</span>
+                      <span className="text-[#94a3b8]"> — {item.dropName} requires linking your Twitch account.</span>
+                    </div>
+                  </div>
+                  <a
+                    href={safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-[#fbbf24] hover:text-[#fde68a] whitespace-nowrap shrink-0"
+                  >
+                    {item.linkUrl ? 'Link account' : 'Connections'}
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

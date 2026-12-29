@@ -64,6 +64,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
       updateCheckRepo: config.updateCheckRepo || 'Amelek13/DropGuard',
       updateNotifyDesktop: config.updateNotifyDesktop !== false,
       backgroundAutoplayGuard: config.backgroundAutoplayGuard !== false,
+      autoCloseFinishedTabs: Boolean(config.autoCloseFinishedTabs),
     },
     null,
     2
@@ -72,8 +73,8 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.6.0",
-  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), shows live Toolbar Badge status & one-click Pause All / Resume All, includes Background Autoplay Guard, auto-closes empty queue tabs, auto-resumes on browser restart, includes a built-in live Dashboard, GitHub Update Watcher, protected auto-claiming, Channel Points, and low-resource tab unloading.",
+  "version": "1.6.4",
+  "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), supports channel-restricted campaigns, one-click queueing, auto-close finished tabs, direct account-link shortcuts, Toolbar Badge & Pause All/Resume All, Background Autoplay Guard, GitHub Update Watcher, and low-resource unloading.",
   "permissions": [
     "tabs",
     "storage",
@@ -995,7 +996,7 @@ function compareSemver(remoteVer, localVer) {
 
 async function getUpdateState() {
   const res = await chrome.storage.local.get(STORAGE_KEYS.UPDATE_STATE);
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
   const raw = res[STORAGE_KEYS.UPDATE_STATE];
   if (!raw || typeof raw !== "object") {
     return {
@@ -1019,7 +1020,7 @@ async function getUpdateState() {
 
 async function checkForExtensionUpdates({ force = false, notify = true } = {}) {
   const config = await getConfig();
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
   if (!force && config.updateCheckEnabled === false) {
     return await getUpdateState();
   }
@@ -1580,10 +1581,11 @@ async function injectIntoExistingDashboardTabs() {
 }
 
 async function buildDashboardSnapshot() {
-  const [config, lockedTabs, invRes, histRes, ledger, userRes, stats, twitchTabs] = await Promise.all([
+  const [config, lockedTabs, invRes, campaignsRes, histRes, ledger, userRes, stats, twitchTabs] = await Promise.all([
     getConfig(),
     getLockedTabs(),
     chrome.storage.local.get(STORAGE_KEYS.INVENTORY),
+    chrome.storage.local.get(STORAGE_KEYS.CAMPAIGNS),
     chrome.storage.local.get(STORAGE_KEYS.HISTORY),
     getClaimLedger(),
     chrome.storage.local.get(STORAGE_KEYS.DETECTED_USERNAME),
@@ -1607,7 +1609,7 @@ async function buildDashboardSnapshot() {
   const [updateState, noDropsCache] = await Promise.all([getUpdateState(), getNoDropsCache()]);
 
   return {
-    version: chrome.runtime.getManifest().version || "1.6.0",
+    version: chrome.runtime.getManifest().version || "1.6.4",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -1618,6 +1620,11 @@ async function buildDashboardSnapshot() {
       linkRequired: [],
       byGame: [],
       expiringSoon: [],
+    },
+    campaigns: campaignsRes[STORAGE_KEYS.CAMPAIGNS] || {
+      scannedAt: 0,
+      parsed: false,
+      openGames: [],
     },
     claimLedger: ledger || {},
     history: Array.isArray(histRes[STORAGE_KEYS.HISTORY]) ? histRes[STORAGE_KEYS.HISTORY] : [],
@@ -1646,7 +1653,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.0";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
   await migrateClaimLedgerIfNeeded();
 
   let config;
@@ -2196,6 +2203,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const config = await getConfig();
       const lock = tabs[targetTabId] || null;
       let confirmedCampaign = false;
+      let campaignAllowedChannels = [];
       if (lock) {
         const [campaignsState, invState] = await Promise.all([getCampaignsState(), getInventoryState()]);
         confirmedCampaign = isGameConfirmedActiveCampaign(
@@ -2204,8 +2212,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           campaignsState,
           invState
         );
+        const nowState = Date.now();
+        if (
+          campaignsState?.parsed &&
+          Array.isArray(campaignsState.openGames) &&
+          nowState - Number(campaignsState.scannedAt || 0) <= CAMPAIGNS_FRESH_MS
+        ) {
+          const matchedCamp = campaignsState.openGames.find((g) =>
+            gameMatchesEntry(lock.gameName, lock.categorySlug, g)
+          );
+          if (matchedCamp && Array.isArray(matchedCamp.allowedChannels) && matchedCamp.allowedChannels.length > 0) {
+            campaignAllowedChannels = matchedCamp.allowedChannels;
+          }
+        }
       }
-      sendResponse({ lock, config, confirmedCampaign });
+      sendResponse({ lock, config, confirmedCampaign, campaignAllowedChannels });
       return;
     }
 
@@ -2932,11 +2953,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "DROPGUARD_CAMPAIGNS_REPORT") {
       const config = await getConfig();
       const report = message.report || {};
+      const sanitizeOpenGame = (g) => {
+        const rawAllowed = Array.isArray(g?.allowedChannels) ? g.allowedChannels : [];
+        const allowedChannels = Array.from(
+          new Set(
+            rawAllowed
+              .map((ch) => String(ch || "").trim().toLowerCase())
+              .filter((ch) => /^[a-z0-9_]{2,30}$/.test(ch))
+          )
+        ).slice(0, 100);
+        const expNum = Number(g?.expiresAt);
+        return {
+          gameName: String(g?.gameName || g?.categorySlug || "").trim(),
+          categorySlug: String(g?.categorySlug || "").trim().toLowerCase(),
+          allowedChannels,
+          isRestricted: Boolean(g?.isRestricted || allowedChannels.length > 0),
+          expiresAt: Number.isFinite(expNum) && expNum > 0 ? expNum : undefined,
+          expiresLabel: typeof g?.expiresLabel === "string" ? g.expiresLabel.slice(0, 60) : "",
+        };
+      };
       const campaignsState = {
         scannedAt: Number(report.scannedAt) || Date.now(),
         parsed: Boolean(report.parsed),
         hasCollapsedAccordions: Boolean(report.hasCollapsedAccordions),
-        openGames: Array.isArray(report.openGames) ? report.openGames : [],
+        openGames: Array.isArray(report.openGames)
+          ? report.openGames.map(sanitizeOpenGame).filter((g) => g.gameName || g.categorySlug)
+          : [],
       };
       await chrome.storage.local.set({ [STORAGE_KEYS.CAMPAIGNS]: campaignsState });
 
@@ -3074,6 +3116,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           };
         });
 
+      if (Array.isArray(report.linkRequired)) {
+        report.linkRequired = report.linkRequired.map((item) => {
+          const safeLink =
+            typeof item?.linkUrl === "string" && /^https:\\/\\//i.test(item.linkUrl.trim())
+              ? item.linkUrl.trim()
+              : undefined;
+          return {
+            gameName: String(item?.gameName || "Unknown game"),
+            dropName: String(item?.dropName || "Twitch reward"),
+            ...(safeLink ? { linkUrl: safeLink } : {}),
+          };
+        });
+      }
+
       report.expiringSoon = expiringSoon;
       await chrome.storage.local.set({ [STORAGE_KEYS.INVENTORY]: report });
 
@@ -3140,9 +3196,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       const campaignsState = await getCampaignsState();
 
-      // Pause tabs where all claimable drops are finished; resume paused tabs if new drops appeared
+      // Pause (or auto-close) tabs where all claimable drops are finished; resume paused tabs if new drops appeared
       const tabs = await getLockedTabs();
       let closedQueueTab = false;
+      let closedFinishedTab = false;
       for (const [idStr, lock] of Object.entries(tabs)) {
         const id = Number(idStr);
         const targetNorm = normGame(lock.gameName);
@@ -3254,35 +3311,57 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           (matchingGames.length > 0 || justClaimedRecently || disappearedAfterBeingSeen);
 
         if (shouldPause) {
-          lock.status = "paused_complete";
-          lock.channel = "";
-          lock.lastWatchTickAt = null;
-          lock.streamStartedAt = null;
-          lock.currentStreamWatchMin = 0;
-          lock.lastReason = \`All claimable drops collected · parked on category page to save memory · checking every \${config.checkupIntervalMin}m\`;
-          tabs[id] = lock;
-          await scheduleAlarmsForTab(id, lock);
-          await applyTabGuardFlags(id, lock);
-          // Navigate away from the heavy stream player/chat page to the lightweight category directory
-          const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
-          try {
-            const tabInfo = await chrome.tabs.get(id);
-            const currentClean = String(tabInfo?.url || "").split("#")[0];
-            if (!tabInfo?.discarded && currentClean !== targetUrl.split("#")[0]) {
-              await chrome.tabs.update(id, { url: targetUrl });
-            } else if (!tabInfo?.discarded) {
-              chrome.tabs.sendMessage(id, { type: "DROPGUARD_SET_PAUSED", paused: true, lock }).catch(() => {});
-              if (config.unloadParkedTabs !== false) {
-                await discardTabSafely(id);
-              }
+          if (config.autoCloseFinishedTabs === true) {
+            notifiedAutoplayTabs.delete(id);
+            delete tabs[id];
+            await removeStartupLockSnapshot(lock);
+            await clearAlarmsForTab(id);
+            try {
+              await chrome.tabs.remove(id);
+            } catch {
+              // Tab may already be closed
             }
-          } catch {
-            // Tab may already be closed
+            closedFinishedTab = true;
+            await pushHistory({
+              kind: "paused",
+              gameName: lock.gameName,
+              message: \`All claimable drops collected — auto-closed \${lock.gameName} tab.\`,
+            });
+            await notifyUser(
+              \`All drops claimed — \${lock.gameName}\`,
+              "Closed finished tab automatically."
+            );
+          } else {
+            lock.status = "paused_complete";
+            lock.channel = "";
+            lock.lastWatchTickAt = null;
+            lock.streamStartedAt = null;
+            lock.currentStreamWatchMin = 0;
+            lock.lastReason = \`All claimable drops collected · parked on category page to save memory · checking every \${config.checkupIntervalMin}m\`;
+            tabs[id] = lock;
+            await scheduleAlarmsForTab(id, lock);
+            await applyTabGuardFlags(id, lock);
+            // Navigate away from the heavy stream player/chat page to the lightweight category directory
+            const targetUrl = directoryUrlForGame(lock.gameName, lock.categorySlug);
+            try {
+              const tabInfo = await chrome.tabs.get(id);
+              const currentClean = String(tabInfo?.url || "").split("#")[0];
+              if (!tabInfo?.discarded && currentClean !== targetUrl.split("#")[0]) {
+                await chrome.tabs.update(id, { url: targetUrl });
+              } else if (!tabInfo?.discarded) {
+                chrome.tabs.sendMessage(id, { type: "DROPGUARD_SET_PAUSED", paused: true, lock }).catch(() => {});
+                if (config.unloadParkedTabs !== false) {
+                  await discardTabSafely(id);
+                }
+              }
+            } catch {
+              // Tab may already be closed
+            }
+            await notifyUser(
+              \`All drops claimed — \${lock.gameName}\`,
+              \`Parked on the category page to save memory. DropGuard will check again in \${config.checkupIntervalMin} minutes.\`
+            );
           }
-          await notifyUser(
-            \`All drops claimed — \${lock.gameName}\`,
-            \`Parked on the category page to save memory. DropGuard will check again in \${config.checkupIntervalMin} minutes.\`
-          );
         } else if (hasOpenClaimable && lock.status === "paused_complete" && !lock.manualPaused && !lock.quietHoursPaused) {
           lock.status = "watching";
           lock.manualUnpaused = false;
@@ -3310,7 +3389,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
       await saveLockedTabs(tabs);
-      await advanceGameRotationQueue(report, config, tabs, { bypassCooldown: closedQueueTab });
+      await advanceGameRotationQueue(report, config, tabs, { bypassCooldown: closedQueueTab || closedFinishedTab });
       await updateToolbarBadge();
       const wakeInfo = tabId ? pendingInventoryWakeTabIds.get(tabId) : null;
       const recentlyWoken = Boolean(wakeInfo && Date.now() - wakeInfo.at < 15000);
@@ -3688,6 +3767,69 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    if (message.type === "DROPGUARD_BRIDGE_SCAN_CAMPAIGNS") {
+      const twitchTabs = await chrome.tabs.query({ url: "https://www.twitch.tv/*" }).catch(() => []);
+      const existingCampaignTabs = (twitchTabs || []).filter((t) =>
+        /^https:\\/\\/www\\.twitch\\.tv\\/(?:[a-z]{2}(?:-[a-z]{2})?\\/)?drops\\/campaigns\\b/i.test(
+          String(t?.url || t?.pendingUrl || "")
+        )
+      );
+      if (existingCampaignTabs.length > 0) {
+        for (const t of existingCampaignTabs) {
+          if (!t?.id) continue;
+          if (t.discarded) {
+            await chrome.tabs.reload(t.id).catch(() => {});
+          } else {
+            chrome.tabs.sendMessage(t.id, { type: "DROPGUARD_SCAN_CAMPAIGNS" }).catch(() => {});
+          }
+        }
+      } else {
+        await chrome.tabs.create({
+          url: "https://www.twitch.tv/drops/campaigns",
+          active: Boolean(message.focus),
+        });
+      }
+      const snapshot = await buildDashboardSnapshot();
+      sendResponse({ ok: true, snapshot });
+      return;
+    }
+
+    if (message.type === "DROPGUARD_BRIDGE_ADD_TO_QUEUE") {
+      const gameName = String(message.gameName || "").trim();
+      const remove = Boolean(message.remove);
+      if (!gameName) {
+        sendResponse({ ok: false, error: "Game name required" });
+        return;
+      }
+      const current = await getConfig();
+      const existingQueue = Array.isArray(current.gameRotationQueue) ? [...current.gameRotationQueue] : [];
+      const targetNorm = normGameName(gameName);
+      const isAlreadyQueued = existingQueue.some((g) => normGameName(g) === targetNorm);
+      let nextQueue = existingQueue;
+      let nextEnabled = Boolean(current.rotationQueueEnabled);
+      if (remove) {
+        nextQueue = existingQueue.filter((g) => normGameName(g) !== targetNorm);
+      } else {
+        if (!isAlreadyQueued) {
+          nextQueue.push(gameName);
+        }
+        nextEnabled = true;
+      }
+      const patch = {
+        gameRotationQueue: nextQueue,
+        rotationQueueEnabled: nextEnabled,
+      };
+      const nextConfig = await persistUserConfig({ ...current, ...patch }, patch);
+      if (!remove) {
+        await clearGameFromNoDropsCache(gameName, slugifyGame(gameName));
+        const [invState, tabs] = await Promise.all([getInventoryState(), getLockedTabs()]);
+        await advanceGameRotationQueue(invState || { byGame: [] }, nextConfig, tabs, { bypassCooldown: true });
+      }
+      const snapshot = await buildDashboardSnapshot();
+      sendResponse({ ok: true, inQueue: !remove, snapshot });
+      return;
+    }
+
     if (message.type === "DROPGUARD_BRIDGE_UPDATE_CONFIG") {
       const current = await getConfig();
       const patch = message.config || {};
@@ -3794,6 +3936,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     liteStreamMode: ${config.liteStreamMode !== false},
     autoResumeOnStartup: ${config.autoResumeOnStartup !== false},
     backgroundAutoplayGuard: ${config.backgroundAutoplayGuard !== false},
+    autoCloseFinishedTabs: ${Boolean(config.autoCloseFinishedTabs)},
   };
   const LITE_STYLE_ID = "dropguard-lite-style";
   let liteChatCollapseAttemptedForChannel = "";
@@ -3803,6 +3946,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   let lastPickAttemptAt = 0;
   let failStreak = 0;
   let confirmedCampaign = false;
+  let campaignAllowedChannels = [];
   let lastCampaignsScanAt = 0;
   let noVerifiedDropsSentForPath = "";
   let lastVideoTime = -1;
@@ -5163,6 +5307,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     streamerRules.preferred.forEach((ch, idx) => {
       if (!preferredOrder.has(ch)) preferredOrder.set(ch, idx);
     });
+    const allowedSet = new Set(
+      (Array.isArray(campaignAllowedChannels) ? campaignAllowedChannels : [])
+        .map(normalizeChannelSlug)
+        .filter(Boolean)
+    );
 
     // Always exclude blocklisted channels even if excludedChannels resets
     const unblockedPool = pool.filter((c) => !blockedSet.has(String(c.channel || "").toLowerCase()));
@@ -5183,17 +5332,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       safeSendMessage({ type: "DROPGUARD_CLEAR_EXCLUDED" });
     }
 
+    // For channel-restricted campaigns, prioritize/restrict to participating creators if any are live
+    if (allowedSet.size > 0) {
+      const restrictedMatches = freshPool.filter((c) => {
+        const ch = String(c.channel || "").toLowerCase();
+        return allowedSet.has(ch) || preferredOrder.has(ch);
+      });
+      if (restrictedMatches.length > 0) {
+        freshPool = restrictedMatches;
+      }
+    }
+
     // 1. Pinned preferred streamers for this game always come first (in user's exact order).
-    // 2. Next, if prioritizing 160p with fewest viewers, sort by viewer count ascending.
-    // 3. Otherwise sort by preferred Drop-tag language priority (default: DropsEnabled).
+    // 2. For channel-restricted campaigns, eligible campaign creators come ahead of general channels.
+    // 3. Next, if prioritizing 160p with fewest viewers, sort by viewer count ascending.
+    // 4. Otherwise sort by preferred Drop-tag language priority (default: DropsEnabled).
     const rankedPool = freshPool
       .map((candidate, index) => {
         const ch = String(candidate.channel || "").toLowerCase();
         const prefRank = preferredOrder.has(ch) ? preferredOrder.get(ch) : Number.MAX_SAFE_INTEGER;
+        const allowedRank = allowedSet.size === 0 || allowedSet.has(ch) ? 0 : 1;
         return {
           candidate,
           index,
           prefRank,
+          allowedRank,
           viewers: Number.isFinite(candidate.viewers) ? candidate.viewers : Number.MAX_SAFE_INTEGER,
           priority: candidate.matchedDropsLabel
             ? matcher.getTagPriority(candidate.matchedDropsLabel, priorityList)
@@ -5202,15 +5365,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       })
       .sort((a, b) => {
         if (a.prefRank !== b.prefRank) return a.prefRank - b.prefRank;
+        if (a.allowedRank !== b.allowedRank) return a.allowedRank - b.allowedRank;
         if (wantLowViewerSort && a.viewers !== b.viewers) return a.viewers - b.viewers;
         if (a.priority !== b.priority) return a.priority - b.priority;
         return a.index - b.index;
       });
 
     const pick = rankedPool[0].candidate;
-    const tagDisplay = preferredOrder.has(String(pick.channel || "").toLowerCase())
+    const pickCh = String(pick.channel || "").toLowerCase();
+    const tagDisplay = preferredOrder.has(pickCh)
       ? \`★ Preferred · \${pick.matchedDropsLabel || "filter=drops"}\`
-      : pick.matchedDropsLabel || "filter=drops";
+      : allowedSet.size > 0 && allowedSet.has(pickCh)
+        ? \`★ Campaign creator · \${pick.matchedDropsLabel || "filter=drops"}\`
+        : pick.matchedDropsLabel || "filter=drops";
     launchStreamCandidate(pick, tagDisplay, onDropsFilteredUrl);
   }
 
@@ -6197,7 +6364,44 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         if (needsLink && completePctCount > 0 && activeClaimBtns.length === 0 && !isExpiredOrMissedContainer) {
           entry.linkRequiredCount += 1;
-          linkRequired.push({ gameName, dropName: \`\${gameName} reward\` });
+          let linkUrl = "";
+          const anchors = Array.from(container.querySelectorAll("a[href]"));
+          let fallbackTwitchConn = "";
+          for (const a of anchors) {
+            if (statusBannerEl && statusBannerEl.contains(a)) continue;
+            const rawHref = (a.getAttribute("href") || "").trim();
+            if (!rawHref || rawHref.startsWith("#")) continue;
+            let resolved = "";
+            try {
+              resolved = new URL(rawHref, "https://www.twitch.tv").toString();
+            } catch {
+              resolved = "";
+            }
+            if (!/^https:\\/\\//i.test(resolved)) continue;
+            if (/\\/settings\\/connections\\b/i.test(resolved)) {
+              if (!fallbackTwitchConn) fallbackTwitchConn = resolved;
+              continue;
+            }
+            if (!/^https:\\/\\/(?:www\\.)?twitch\\.tv\\/(?:directory|drops)\\b/i.test(resolved)) {
+              linkUrl = resolved;
+              break;
+            }
+          }
+          if (!linkUrl) {
+            linkUrl = fallbackTwitchConn || "https://www.twitch.tv/settings/connections";
+          }
+          const rewardLabelEl = container.querySelector("h4, h3, strong, p");
+          const rewardText = (rewardLabelEl?.textContent || "").trim();
+          const dropName =
+            rewardText &&
+            rewardText.length > 2 &&
+            rewardText.length < 70 &&
+            rewardText.toLowerCase() !== gameName.toLowerCase()
+              ? rewardText
+              : \`\${gameName} reward\`;
+          if (!linkRequired.some((x) => x.gameName === gameName && x.dropName === dropName)) {
+            linkRequired.push({ gameName, dropName, ...(linkUrl ? { linkUrl } : {}) });
+          }
         }
         if (hasClaimedText && activeClaimBtns.length === 0) {
           entry.claimedCount += 1;
@@ -6233,6 +6437,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return /^\\/(?:[a-z]{2}(?:-[a-z]{2})?\\/)?drops\\/campaigns\\b/i.test(location.pathname);
   }
 
+  function extractParticipatingChannelsFromCard(card) {
+    if (!card || card === document.body || card.tagName === "MAIN") return [];
+    const channels = new Set();
+    const links = Array.from(card.querySelectorAll('a[href]'));
+    for (const a of links) {
+      if (statusBannerEl && statusBannerEl.contains(a)) continue;
+      const slug = extractChannelFromHref(a.getAttribute("href"));
+      if (slug) channels.add(slug);
+      if (channels.size >= 100) break;
+    }
+    return Array.from(channels);
+  }
+
   function scanOpenCampaignsPage(force) {
     if (!isExtensionAlive() || !isDropsCampaignsPage()) return;
     const now = Date.now();
@@ -6261,6 +6478,35 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     };
 
     const openMap = new Map();
+    const mergeCampaignEntry = (key, incoming) => {
+      const prev = openMap.get(key);
+      if (!prev) {
+        openMap.set(key, incoming);
+        return;
+      }
+      // If any open campaign for the game is unrestricted, keep the game unrestricted overall
+      let allowedChannels = prev.allowedChannels || [];
+      let isRestricted = Boolean(prev.isRestricted);
+      if (!prev.isRestricted || !incoming.isRestricted) {
+        allowedChannels = [];
+        isRestricted = false;
+      } else {
+        allowedChannels = Array.from(new Set([...prev.allowedChannels, ...incoming.allowedChannels])).slice(0, 100);
+        isRestricted = allowedChannels.length > 0;
+      }
+      const prevExp = Number(prev.expiresAt || 0);
+      const incExp = Number(incoming.expiresAt || 0);
+      const useIncomingExp = incExp > 0 && (!prevExp || incExp < prevExp);
+      openMap.set(key, {
+        gameName: prev.gameName || incoming.gameName,
+        categorySlug: prev.categorySlug || incoming.categorySlug,
+        allowedChannels,
+        isRestricted,
+        expiresAt: useIncomingExp ? incExp : prev.expiresAt,
+        expiresLabel: useIncomingExp ? incoming.expiresLabel : prev.expiresLabel,
+      });
+    };
+
     const candidates = Array.from(
       mainRoot.querySelectorAll('a[href*="/directory/category/"], a[href*="/directory/game/"]')
     );
@@ -6280,9 +6526,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const categorySlug = extractSlugFromCategoryLink(link);
       if (!gameName && !categorySlug) continue;
       const key = categorySlug || gameName.toLowerCase();
-      if (!openMap.has(key)) {
-        openMap.set(key, { gameName: gameName || categorySlug, categorySlug });
-      }
+      const allowedChannels = extractParticipatingChannelsFromCard(card);
+      const expInfo = card ? extractCampaignExpiration(card, cardText) : null;
+      mergeCampaignEntry(key, {
+        gameName: gameName || categorySlug,
+        categorySlug,
+        allowedChannels,
+        isRestricted: allowedChannels.length > 0,
+        expiresAt: expInfo?.expiresAt,
+        expiresLabel: expInfo?.expiresLabel || "",
+      });
     }
 
     // Also inspect collapsed campaign accordion headers so games without expanded category links are still recognized
@@ -6302,8 +6555,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!rawTitle || rawTitle.length > 90) continue;
       const slug = matcher.slugifyGameName ? matcher.slugifyGameName(rawTitle) : "";
       const key = slug || rawTitle.toLowerCase();
+      const accCard =
+        btn.closest('article, section, [data-a-target*="campaign"], [data-test-selector*="campaign"]') ||
+        btn.parentElement?.parentElement;
+      const accText = accCard ? accCard.textContent || "" : rawTitle;
+      const allowedChannels = btn.getAttribute("aria-expanded") === "true" ? extractParticipatingChannelsFromCard(accCard) : [];
+      const expInfo = accCard ? extractCampaignExpiration(accCard, accText) : null;
       if (key && !openMap.has(key)) {
-        openMap.set(key, { gameName: rawTitle, categorySlug: slug });
+        openMap.set(key, {
+          gameName: rawTitle,
+          categorySlug: slug,
+          allowedChannels,
+          isRestricted: allowedChannels.length > 0,
+          expiresAt: expInfo?.expiresAt,
+          expiresLabel: expInfo?.expiresLabel || "",
+        });
       }
     }
 
@@ -6608,6 +6874,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             : \` · \${qualityLowestHeight}p (no 160p)\`;
       }
       const preferredBadge = isPreferredChannel ? " · ★ Preferred" : "";
+      const restrictedBadge =
+        !isPreferredChannel &&
+        Array.isArray(campaignAllowedChannels) &&
+        campaignAllowedChannels.includes(channel.toLowerCase())
+          ? " · ★ Campaign creator"
+          : "";
       if (autoplayBlockedReported) {
         renderStatusBanner(
           \`DropGuard · Autoplay blocked by browser on \${channel} — click tab once to play\`,
@@ -6625,7 +6897,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
       } else {
         renderStatusBanner(
-          \`DropGuard · Locked to \${currentLock.gameName} · \${label || "DropsEnabled"} · \${audioSummary}\${qualitySummary}\${affRoleBadge}\${preferredBadge}\${currentLock.manualUnpaused ? " · Manual play" : ""}\`,
+          \`DropGuard · Locked to \${currentLock.gameName} · \${label || "DropsEnabled"} · \${audioSummary}\${qualitySummary}\${affRoleBadge}\${preferredBadge}\${restrictedBadge}\${currentLock.manualUnpaused ? " · Manual play" : ""}\`,
           [
             { actionLabel: "Skip stream", onAction: () => triggerSkipStream(), variant: "secondary" },
             { actionLabel: "Pause", onAction: () => triggerManualPause() },
@@ -6814,9 +7086,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!res) return;
       currentLock = res.lock;
       confirmedCampaign = Boolean(res.confirmedCampaign);
+      campaignAllowedChannels = Array.isArray(res.campaignAllowedChannels)
+        ? res.campaignAllowedChannels.map(normalizeChannelSlug).filter(Boolean)
+        : [];
       currentConfig = { ...currentConfig, ...(res.config || {}) };
       syncLockedTabFavicon();
       if (!currentLock) {
+        campaignAllowedChannels = [];
         renderStatusBanner("");
       }
       syncLiteStreamMode();
@@ -7435,6 +7711,7 @@ render();
     <label class="check"><input id="autoClaimPoints" type="checkbox" /> Auto-claim Channel Points bonus chests</label>
     <label class="check"><input id="notify" type="checkbox" /> Show Chrome desktop notifications</label>
     <label class="check"><input id="pauseComplete" type="checkbox" /> Pause stream when all claimable drops are collected</label>
+    <label class="check"><input id="autoCloseFinishedTabs" type="checkbox" /> Auto-close finished tabs once all claimable drops are claimed (instead of parking)</label>
     <label class="check"><input id="notifyOnce" type="checkbox" /> Notify only once for unlinked-game drops</label>
     <label class="check"><input id="skipPaidSub" type="checkbox" /> Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</label>
     <label class="check"><input id="smartStall" type="checkbox" /> Smart stall detection (recover frozen video or error overlays)</label>
@@ -7549,6 +7826,7 @@ async function load() {
   document.getElementById("autoClaimPoints").checked = Boolean(cfg.autoClaimChannelPoints);
   document.getElementById("notify").checked = Boolean(cfg.notificationsEnabled);
   document.getElementById("pauseComplete").checked = Boolean(cfg.pauseWhenAllClaimableComplete);
+  document.getElementById("autoCloseFinishedTabs").checked = Boolean(cfg.autoCloseFinishedTabs);
   document.getElementById("notifyOnce").checked = Boolean(cfg.notifyOnceForUnlinked);
   document.getElementById("skipPaidSub").checked = cfg.skipPaidSubCampaigns !== false;
   document.getElementById("smartStall").checked = cfg.smartStallDetection !== false;
@@ -7608,7 +7886,7 @@ function renderOptionsUpdateStatus(st) {
     }
     return;
   }
-  el.textContent = "Up to date (v" + (st.currentVersion || "1.6.0") + ").";
+  el.textContent = "Up to date (v" + (st.currentVersion || "1.6.4") + ").";
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
@@ -7653,6 +7931,7 @@ document.getElementById("save-btn").addEventListener("click", async () => {
     autoClaimChannelPoints: document.getElementById("autoClaimPoints").checked,
     notificationsEnabled: document.getElementById("notify").checked,
     pauseWhenAllClaimableComplete: document.getElementById("pauseComplete").checked,
+    autoCloseFinishedTabs: document.getElementById("autoCloseFinishedTabs").checked,
     notifyOnceForUnlinked: document.getElementById("notifyOnce").checked,
     skipPaidSubCampaigns: document.getElementById("skipPaidSub").checked,
     smartStallDetection: document.getElementById("smartStall").checked,
@@ -7722,11 +8001,15 @@ document.getElementById("checkUpdatesBtn").addEventListener("click", async () =>
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.6.0 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.6.4 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
 ## Features
+- **One-Click "Lock / Queue Discovered Campaigns"**: Lock tabs or toggle **+ Queue / Queued ✓** directly next to scanned Inventory & \`/drops/campaigns\` games in the dashboard and studio live view.
+- **Channel-Restricted Campaign Support**: Reads participating creator links when \`/drops/campaigns\` is open, prioritizes eligible creators on the category grid, and marks \`★ Campaign creator\` on the stream banner.
+- **Auto-Close Finished Tabs Option**: Choose between parking completed tabs on the category page (low RAM) or automatically closing finished tabs once all claimable drops are claimed.
+- **Direct "Link Account" Shortcut**: Captures account-linking prompt URLs in Inventory and adds direct **Link account ↗** buttons in the dashboard and studio live view.
 - **Extension Toolbar Badge & "Pause All / Resume All"**: Live toolbar badge showing active watching tabs, \`Zz\` during Quiet Hours, or \`!\` when drops or playback need attention, plus one-click **Pause All / Resume All** in the popup and dashboard.
 - **Background Autoplay Guard**: Applies muted fallback & play-button recovery if Chrome blocks unmuted playback in background/reopened tabs, sends a one-time alert if still blocked, and clears once playback begins.
 - **GitHub Update Watcher**: Checks public GitHub Releases daily (or manually on demand) against your configured repository (default \`Amelek13/DropGuard\`), shows an update banner with direct \`.zip\` download and release links in the popup and built-in dashboard, and notifies once per new release (respecting Quiet Hours).
@@ -7860,7 +8143,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.6.0";
+      let version = "1.6.4";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -7890,6 +8173,8 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
       FOCUS_TAB: () => ({ type: "DROPGUARD_BRIDGE_FOCUS_TAB", tabId: payload?.tabId }),
       CHECKUP_TAB: () => ({ type: "DROPGUARD_BRIDGE_CHECKUP_TAB", tabId: payload?.tabId }),
       SCAN_INVENTORY: () => ({ type: "DROPGUARD_BRIDGE_SCAN_INVENTORY" }),
+      SCAN_CAMPAIGNS: () => ({ type: "DROPGUARD_BRIDGE_SCAN_CAMPAIGNS", ...(payload || {}) }),
+      ADD_TO_QUEUE: () => ({ type: "DROPGUARD_BRIDGE_ADD_TO_QUEUE", ...(payload || {}) }),
       UPDATE_CONFIG: () => ({ type: "DROPGUARD_BRIDGE_UPDATE_CONFIG", config: payload?.config || {} }),
       CLEAR_HISTORY: () => ({ type: "DROPGUARD_BRIDGE_CLEAR_HISTORY" }),
       RUN_ROTATION: () => ({ type: "DROPGUARD_BRIDGE_RUN_ROTATION" }),
@@ -7938,7 +8223,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.6.0",
+    version: chrome.runtime.getManifest().version || "1.6.4",
   });
 })();
 `,
@@ -7960,7 +8245,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.6.0</span>
+          <span id="ext-version" class="brand-ver">v1.6.4</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -8131,6 +8416,29 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
               </div>
             </div>
 
+            <div class="block">
+              <div class="section-bar compact">
+                <div>
+                  <h3 class="subhead no-mb">Discovered open campaigns</h3>
+                  <p id="campaigns-scan-label" class="section-desc mono">Scanned from twitch.tv/drops/campaigns</p>
+                </div>
+                <button type="button" id="dash-scan-campaigns-btn" class="btn btn-sm">Scan /drops/campaigns</button>
+              </div>
+              <div class="panel table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>Game</th>
+                      <th>Eligible creators</th>
+                      <th class="right">Ends</th>
+                      <th class="right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="discovered-campaigns-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+
             <div id="expiring-soon-block" class="block hidden">
               <h3 id="expiring-soon-title" class="subhead">Ending soon</h3>
               <div id="expiring-soon-list" class="panel amber-border divide-y"></div>
@@ -8244,6 +8552,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
                 <label class="check"><input id="cfg-affiliates-lowest" type="checkbox" /> <span>Affiliates &amp; Partners only with lowest viewers (skips non-affiliated channels)</span></label>
                 <label class="check"><input id="cfg-nosleep" type="checkbox" /> <span>Prevent Chrome from putting active stream tabs to sleep</span></label>
                 <label class="check"><input id="cfg-pause" type="checkbox" /> <span>Auto-pause locked streams when all claimable drops are claimed</span></label>
+                <label class="check"><input id="cfg-auto-close" type="checkbox" /> <span>Auto-close finished tabs once all claimable drops are claimed (instead of parking)</span></label>
                 <label class="check"><input id="cfg-notify" type="checkbox" /> <span>Show desktop notifications</span></label>
                 <label class="check"><input id="cfg-notify-once" type="checkbox" /> <span>Notify only once per unlinked game reward</span></label>
                 <label class="check"><input id="cfg-skip-paid-sub" type="checkbox" /> <span>Skip Subscription / Gift-Sub ("Support a Streamer") campaigns</span></label>
@@ -8831,6 +9140,7 @@ html, body {
     document.getElementById("cfg-affiliates-lowest").checked = cfg.affiliatesOnlyLowestViewers !== false;
     document.getElementById("cfg-nosleep").checked = Boolean(cfg.preventTabSleep);
     document.getElementById("cfg-pause").checked = Boolean(cfg.pauseWhenAllClaimableComplete);
+    document.getElementById("cfg-auto-close").checked = Boolean(cfg.autoCloseFinishedTabs);
     document.getElementById("cfg-notify").checked = Boolean(cfg.notificationsEnabled);
     document.getElementById("cfg-notify-once").checked = Boolean(cfg.notifyOnceForUnlinked);
     document.getElementById("cfg-skip-paid-sub").checked = cfg.skipPaidSubCampaigns !== false;
@@ -9201,6 +9511,31 @@ html, body {
     document.getElementById("last-scan-label").textContent =
       "Last scan: " + (inv.scannedAt ? formatRelative(inv.scannedAt) : "Not scanned yet");
 
+    const queueList = Array.isArray(cfg.gameRotationQueue) ? cfg.gameRotationQueue : [];
+    const normGameKey = (v) =>
+      String(v || "")
+        .toLowerCase()
+        .replace(/['’]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .trim();
+    const isGameQueued = (name) => {
+      const k = normGameKey(name);
+      return Boolean(k && queueList.some((q) => normGameKey(q) === k));
+    };
+    const makeQueueBtn = (gameName) => {
+      const queued = isGameQueued(gameName);
+      const qBtn = el("button", "link-btn", queued ? "Queued ✓" : "+ Queue");
+      qBtn.type = "button";
+      if (queued) qBtn.style.color = "#4ade80";
+      qBtn.style.marginRight = "10px";
+      qBtn.addEventListener("click", async () => {
+        await send({ type: "DROPGUARD_BRIDGE_ADD_TO_QUEUE", gameName, remove: queued });
+        await refreshSnapshot();
+        showToast(queued ? "Removed " + gameName + " from queue" : "Queued " + gameName + " for rotation");
+      });
+      return qBtn;
+    };
+
     const tbody = document.getElementById("campaigns-tbody");
     tbody.innerHTML = "";
     const games = inv.byGame || [];
@@ -9226,6 +9561,7 @@ html, body {
         tr.appendChild(el("td", "right mono muted", g.paidSubOnlyCount || 0));
         tr.appendChild(el("td", isExpiring ? "right mono amber" : "right mono muted", formatDashTimeLeft(g.expiresAt, g.expiresLabel)));
         const actTd = el("td", "right");
+        actTd.appendChild(makeQueueBtn(g.gameName));
         const lockBtn = el("button", "link-btn", "+ Lock tab");
         lockBtn.type = "button";
         lockBtn.addEventListener("click", async () => {
@@ -9237,6 +9573,51 @@ html, body {
         tr.appendChild(actTd);
         tbody.appendChild(tr);
       });
+    }
+
+    const campaignsData = snapshot.campaigns || { scannedAt: 0, parsed: false, openGames: [] };
+    const campScanLabel = document.getElementById("campaigns-scan-label");
+    if (campScanLabel) {
+      campScanLabel.textContent = campaignsData.scannedAt
+        ? "Last /drops/campaigns scan: " + formatRelative(campaignsData.scannedAt) + " (" + (campaignsData.openGames || []).length + " open)"
+        : "Not scanned yet — open twitch.tv/drops/campaigns or click Scan /drops/campaigns.";
+    }
+    const discBody = document.getElementById("discovered-campaigns-tbody");
+    if (discBody) {
+      discBody.innerHTML = "";
+      const openGames = campaignsData.openGames || [];
+      if (openGames.length === 0) {
+        const tr = el("tr");
+        const td = el("td", "empty", "No open campaigns scanned yet. Click Scan /drops/campaigns to discover eligible games.");
+        td.colSpan = 4;
+        tr.appendChild(td);
+        discBody.appendChild(tr);
+      } else {
+        openGames.forEach((c) => {
+          const tr = el("tr");
+          tr.appendChild(el("td", "", c.gameName || c.categorySlug));
+          const allowed = Array.isArray(c.allowedChannels) ? c.allowedChannels : [];
+          if (c.isRestricted && allowed.length > 0) {
+            const preview = allowed.slice(0, 3).join(", ") + (allowed.length > 3 ? " +" + (allowed.length - 3) + " more" : "");
+            tr.appendChild(el("td", "amber mono", "Restricted (" + allowed.length + "): " + preview));
+          } else {
+            tr.appendChild(el("td", "muted", "All Drops streams"));
+          }
+          tr.appendChild(el("td", "right mono muted", formatDashTimeLeft(c.expiresAt, c.expiresLabel)));
+          const actTd = el("td", "right");
+          actTd.appendChild(makeQueueBtn(c.gameName || c.categorySlug));
+          const lockBtn = el("button", "link-btn", "+ Lock tab");
+          lockBtn.type = "button";
+          lockBtn.addEventListener("click", async () => {
+            await send({ type: "DROPGUARD_BRIDGE_OPEN_LOCKED_TAB", gameName: c.gameName || c.categorySlug, focus: false });
+            switchView("tabs");
+            showToast("Opened locked tab for " + (c.gameName || c.categorySlug));
+          });
+          actTd.appendChild(lockBtn);
+          tr.appendChild(actTd);
+          discBody.appendChild(tr);
+        });
+      }
     }
 
     const expBlock = document.getElementById("expiring-soon-block");
@@ -9280,6 +9661,15 @@ html, body {
     links.forEach((item) => {
       const row = el("div", "row-item");
       row.appendChild(el("div", "row-title amber", item.gameName + " — " + item.dropName + " (account link required)"));
+      const rawUrl = typeof item.linkUrl === "string" && /^https:\\/\\//i.test(item.linkUrl)
+        ? item.linkUrl
+        : "https://www.twitch.tv/settings/connections";
+      const hasDirect = typeof item.linkUrl === "string" && /^https:\\/\\//i.test(item.linkUrl) && !/\\/settings\\/connections\\b/i.test(item.linkUrl);
+      const linkBtn = el("a", "link-btn", hasDirect ? "Link account ↗" : "Connections ↗");
+      linkBtn.href = rawUrl;
+      linkBtn.target = "_blank";
+      linkBtn.rel = "noopener noreferrer";
+      row.appendChild(linkBtn);
       linkList.appendChild(row);
     });
 
@@ -9335,13 +9725,13 @@ html, body {
           "Update available: v" +
           updateState.latestVersion +
           " (installed v" +
-          (updateState.currentVersion || "1.6.0") +
+          (updateState.currentVersion || "1.6.4") +
           ") — checked " +
           formatRelative(updateState.checkedAt);
       } else {
         statusHint.textContent =
           "Up to date (v" +
-          (updateState.currentVersion || "1.6.0") +
+          (updateState.currentVersion || "1.6.4") +
           ") · checked " +
           formatRelative(updateState.checkedAt);
       }
@@ -9364,7 +9754,7 @@ html, body {
         "DropGuard v" +
           updateState.latestVersion +
           " is available on GitHub (installed: v" +
-          (updateState.currentVersion || "1.6.0") +
+          (updateState.currentVersion || "1.6.4") +
           ")"
       )
     );
@@ -9401,7 +9791,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.6.0");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.6.4");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
@@ -9433,6 +9823,10 @@ html, body {
     await send({ type: "DROPGUARD_BRIDGE_SCAN_INVENTORY" });
     showToast("Scanning Twitch Drops inventory...");
   }
+  async function triggerCampaignsScan() {
+    await send({ type: "DROPGUARD_BRIDGE_SCAN_CAMPAIGNS", focus: false });
+    showToast("Scanning Twitch /drops/campaigns...");
+  }
   async function triggerUpdateCheck() {
     showToast("Checking GitHub Releases...");
     const res = await send({ type: "DROPGUARD_BRIDGE_CHECK_UPDATES" });
@@ -9444,13 +9838,17 @@ html, body {
     } else if (st.status === "update_available") {
       showToast("DropGuard v" + st.latestVersion + " is available!");
     } else {
-      showToast("DropGuard v" + (st.currentVersion || "1.6.0") + " is up to date.");
+      showToast("DropGuard v" + (st.currentVersion || "1.6.4") + " is up to date.");
     }
   }
   document.getElementById("check-updates-btn").addEventListener("click", triggerUpdateCheck);
   document.getElementById("dash-check-updates-btn").addEventListener("click", triggerUpdateCheck);
   document.getElementById("scan-inv-btn").addEventListener("click", triggerScan);
   document.getElementById("drops-scan-btn").addEventListener("click", triggerScan);
+  const dashCampScanBtn = document.getElementById("dash-scan-campaigns-btn");
+  if (dashCampScanBtn) {
+    dashCampScanBtn.addEventListener("click", triggerCampaignsScan);
+  }
   document.getElementById("refresh-ui-btn").addEventListener("click", async () => {
     await refreshSnapshot();
     showToast("Synced with Chrome");
@@ -9574,6 +9972,7 @@ html, body {
       affiliatesOnlyLowestViewers: document.getElementById("cfg-affiliates-lowest").checked,
       preventTabSleep: document.getElementById("cfg-nosleep").checked,
       pauseWhenAllClaimableComplete: document.getElementById("cfg-pause").checked,
+      autoCloseFinishedTabs: document.getElementById("cfg-auto-close").checked,
       notificationsEnabled: document.getElementById("cfg-notify").checked,
       notifyOnceForUnlinked: document.getElementById("cfg-notify-once").checked,
       skipPaidSubCampaigns: document.getElementById("cfg-skip-paid-sub").checked,
