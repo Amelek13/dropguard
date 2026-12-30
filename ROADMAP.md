@@ -2,6 +2,10 @@
 
 Planned improvements for **DropGuard for Twitch**, keeping everything local, lightweight, and respectful of Twitch rate limits.
 
+## Completed in v1.6.5
+
+- **Duplicate & Multi-Day Drop Claiming Fix**: Scopes Claim Ledger keys by campaign title and tile position when campaigns reuse reward names (`"Common"`, `"Rare"`, `"Legendary"`), isolates per-tile verification checks, handles image-only game links, and resets stale ledger blocks.
+
 ## Completed in v1.6.4
 
 - **One-Click "Lock / Queue Discovered Campaigns"**: Lock tabs or toggle **+ Queue / Queued ✓** directly next to scanned Inventory and `/drops/campaigns` open campaigns inside the **Drops & Claims** view, with a one-click **Scan /drops/campaigns** button.

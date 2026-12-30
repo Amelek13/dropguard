@@ -2,7 +2,9 @@
 
 Automated multi-tab Twitch Drops & Channel Points Chrome extension (Manifest V3) with a built-in live dashboard.
 
-## Features (v1.6.4)
+## Features (v1.6.5)
+
+- **Duplicate & Multi-Day Drop Claim Fix**: Uniquely identifies rewards by campaign title and tile slot so campaigns with repeated reward names across tiers or days (such as `"Common"`, `"Rare"`, and `"Legendary"` crates) claim every ready drop cleanly without key collisions, including box-art-only category links.
 
 - **One-Click "Lock / Queue Discovered Campaigns"**: Lock a tab or toggle **+ Queue / Queued ✓** right next to any campaign scanned from `/drops/inventory` or **Discovered open campaigns** (`/drops/campaigns`) inside both the built-in dashboard and studio live view, with a one-click **Scan /drops/campaigns** trigger.
 - **Channel-Restricted Campaign Support**: Reads participating creator links whenever `/drops/campaigns` is open, stores eligible channels per game, automatically filters/prioritizes eligible creators in category directories, and shows `· ★ Campaign creator` on the in-page banner.

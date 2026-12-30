@@ -2,6 +2,15 @@
 
 All notable changes to **DropGuard for Twitch** are documented here.
 
+## v1.6.5
+
+- **Fixed Ready Drops Being Skipped in Multi-Day & Same-Name Campaigns (e.g., Escape from Tarkov "Common / Rare / Legendary" drops)**:
+  - **Campaign + tile-slot reward keys**: `buildDropKey` now scopes reward keys by campaign title (e.g., `Winter Drops 26/27 day 3` vs `day 4`) and appends the grid tile slot when multiple rewards in a campaign share the same name (`"Common"`, `"Rare"`, `"Legendary"`), preventing earlier claimed drops from permanently blocking subsequent identical drops.
+  - **Scoped claim verification & grid guard**: `verifyClaimUpdated` checks the specific clicked tile's card before searching document-wide so sibling ready buttons never trigger false confirmation timeouts, and `resolveDropCardForButton` stops before climbing into multi-tile grids.
+  - **Image-only game link fallback**: Uses `img[alt]` / category slug fallback when a campaign's category link wraps only box art with empty text.
+  - **Immediate claiming with active progress bars**: `hasTwitchLoadingPlaceholder` no longer mistakes determinate drop progress bars (`[role="progressbar"][aria-valuenow]`) for loading spinners, eliminating spurious 25-second inventory claim delays when other drops are in progress.
+  - **Stale claim ledger recovery**: Bumps `CLAIM_LEDGER_SCHEMA_VERSION` to `3` to clear stale transient blocks, and allows active enabled Claim buttons on Twitch Inventory to claim cleanly if more than 2 minutes have passed since an earlier claim on that key.
+
 ## v1.6.4
 
 - **One-Click "Lock / Queue Discovered Campaigns"**:

@@ -73,7 +73,7 @@ export function generateExtensionFiles(config: ExtensionConfig): ExtensionFileSp
   const manifest = `{
   "manifest_version": 3,
   "name": "DropGuard for Twitch",
-  "version": "1.6.4",
+  "version": "1.6.5",
   "description": "Locks Twitch tabs to chosen games with active Drops (prioritizing DropsEnabled by default with selectable tag language), supports channel-restricted campaigns, one-click queueing, auto-close finished tabs, direct account-link shortcuts, Toolbar Badge & Pause All/Resume All, Background Autoplay Guard, GitHub Update Watcher, and low-resource unloading.",
   "permissions": [
     "tabs",
@@ -283,7 +283,7 @@ const CLAIM_LOCK_TTL_MS = 45000;
 const CLAIM_COOLDOWN_MS = 30000;
 const MAX_CLAIM_ATTEMPTS = 3;
 const CLAIM_RETRY_RECOVERY_MS = 15 * 60 * 1000;
-const CLAIM_LEDGER_SCHEMA_VERSION = 2;
+const CLAIM_LEDGER_SCHEMA_VERSION = 3;
 const MAX_LEDGER_ENTRIES = 300;
 const CLAIM_LEDGER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const AUTO_OPEN_INVENTORY_COOLDOWN_MS = 30 * 60 * 1000;
@@ -996,7 +996,7 @@ function compareSemver(remoteVer, localVer) {
 
 async function getUpdateState() {
   const res = await chrome.storage.local.get(STORAGE_KEYS.UPDATE_STATE);
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.5";
   const raw = res[STORAGE_KEYS.UPDATE_STATE];
   if (!raw || typeof raw !== "object") {
     return {
@@ -1020,7 +1020,7 @@ async function getUpdateState() {
 
 async function checkForExtensionUpdates({ force = false, notify = true } = {}) {
   const config = await getConfig();
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.5";
   if (!force && config.updateCheckEnabled === false) {
     return await getUpdateState();
   }
@@ -1609,7 +1609,7 @@ async function buildDashboardSnapshot() {
   const [updateState, noDropsCache] = await Promise.all([getUpdateState(), getNoDropsCache()]);
 
   return {
-    version: chrome.runtime.getManifest().version || "1.6.4",
+    version: chrome.runtime.getManifest().version || "1.6.5",
     syncedAt: Date.now(),
     detectedUsername: userRes[STORAGE_KEYS.DETECTED_USERNAME] || "",
     config,
@@ -1653,7 +1653,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   const existingRes = await chrome.storage.local.get([STORAGE_KEYS.CONFIG, STORAGE_KEYS.USER_SETTINGS]);
   const existingStored = existingRes[STORAGE_KEYS.CONFIG] || {};
   const existingOverrides = existingRes[STORAGE_KEYS.USER_SETTINGS] || {};
-  const currentVersion = chrome.runtime.getManifest().version || "1.6.4";
+  const currentVersion = chrome.runtime.getManifest().version || "1.6.5";
   await migrateClaimLedgerIfNeeded();
 
   let config;
@@ -2498,10 +2498,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const ledger = await getClaimLedger();
       let entry = ledger[dropKey];
 
-      // 2. Skip already-confirmed or permanently unclaimable/expired/missed drops (auto-recover transient timeouts after 15m)
+      // 2. Prevent rapid double-clicks right after confirming (within 2m), while still allowing recurring or active Claim buttons later
       if (entry?.status === "claimed" && !isLegacyGenericDropKey(dropKey)) {
-        sendResponse({ allowed: false, reason: "already_claimed" });
-        return;
+        const claimedAt = entry.confirmedAt || entry.lastAttemptAt || 0;
+        if (claimedAt && now - claimedAt < 120000) {
+          sendResponse({ allowed: false, reason: "already_claimed" });
+          return;
+        }
+        entry = { ...entry, attempts: 0, status: "cooldown" };
       }
       if (entry?.status === "unclaimable") {
         const canRecoverTransient =
@@ -5152,10 +5156,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   function hasTwitchLoadingPlaceholder(root) {
     const scope = root || document.querySelector("main") || document.body;
     if (!scope) return false;
-    return Boolean(
+    if (
       scope.querySelector(
-        '[role="progressbar"], .tw-loading-spinner, .tw-placeholder, [data-test-selector*="loading"], [class*="placeholder" i], [class*="skeleton" i], [aria-busy="true"]'
+        '.tw-loading-spinner, .tw-placeholder, [data-test-selector*="loading"], [class*="placeholder" i], [class*="skeleton" i], [aria-busy="true"]'
       )
+    ) {
+      return true;
+    }
+    // Only treat role="progressbar" as a loading spinner when it has no aria-valuenow (drop bars have aria-valuenow)
+    const progressBars = Array.from(scope.querySelectorAll('[role="progressbar"]'));
+    return progressBars.some(
+      (bar) => !bar.hasAttribute("aria-valuenow") && !/\\d{1,3}\\s*%/.test(bar.textContent || "")
     );
   }
 
@@ -5523,8 +5534,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .slice(0, 80);
   }
 
-  function buildDropKey(gameName, dropName) {
-    return \`\${normalizeDropKeyPart(gameName) || "game"}::\${normalizeDropKeyPart(dropName) || "drop"}\`;
+  function buildDropKey(gameName, dropName, campaignTitle = "", tileSlot = 0) {
+    const gamePart = normalizeDropKeyPart(gameName) || "game";
+    const campPart = normalizeDropKeyPart(campaignTitle);
+    const dropPart = normalizeDropKeyPart(dropName) || "drop";
+    const slotSuffix = tileSlot > 0 ? \`#\${tileSlot}\` : "";
+    if (campPart && campPart !== gamePart) {
+      return \`\${gamePart}::\${campPart}::\${dropPart}\${slotSuffix}\`;
+    }
+    return \`\${gamePart}::\${dropPart}\${slotSuffix}\`;
   }
 
   function getCleanButtonText(button) {
@@ -5638,6 +5656,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (text.length > 700) break;
       const claimBtnCount = countClaimLikeButtons(cur);
       if (claimBtnCount > 1) break;
+      // Never climb out of a leaf reward tile into a multi-tile campaign grid
+      if (cur.querySelectorAll('img').length > 1 || cur.querySelectorAll('[role="progressbar"]').length > 1) {
+        break;
+      }
 
       const btnText = getCleanButtonText(button);
       const hasDistinctLabel = Boolean(
@@ -5705,6 +5727,64 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return \`Reward #\${fallbackIndex + 1}\`;
   }
 
+  function extractCampaignTitleForClaim(campaignContainer, gameName = "") {
+    if (!campaignContainer) return "";
+    const gameNorm = normalizeDropKeyPart(gameName);
+    const headings = Array.from(campaignContainer.querySelectorAll("h2, h3, h4, strong, p, a"));
+    for (const h of headings) {
+      if (h.closest('a[href*="/directory/"]')) continue;
+      if (h.closest('[role="progressbar"]')) continue;
+      const txt = (h.textContent || "").replace(/\\s+/g, " ").trim();
+      if (!txt || txt.length < 3 || txt.length > 90) continue;
+      if (/^(?:ends?|expires?|slutdatum|om detta|about this|learn more|participating|deltagande|för att)/i.test(txt)) continue;
+      if (/^\\d{1,3}\\s*%/.test(txt)) continue;
+      if (isClaimButtonLabel(txt) || CLAIMED_LABEL_RE.test(txt)) continue;
+      if (gameNorm && normalizeDropKeyPart(txt) === gameNorm) continue;
+      return txt;
+    }
+    return "";
+  }
+
+  function getDuplicateAwareTileSlot(rewardCard, campaignContainer, baseDropName) {
+    if (!rewardCard || !rewardCard.parentElement) return 0;
+    const gridChildren = Array.from(rewardCard.parentElement.children);
+    const idx = gridChildren.indexOf(rewardCard);
+    if (idx < 0 || gridChildren.length <= 1) return 0;
+
+    // Detect if any sibling tile in this campaign/grid shares the exact same reward title (e.g. "Common", "Rare", "Legendary")
+    const targetNorm = normalizeDropKeyPart(baseDropName);
+    const scope = campaignContainer || rewardCard.parentElement;
+    let sameNameCount = 0;
+    if (targetNorm && scope) {
+      for (const child of gridChildren) {
+        const childText = (child.innerText || child.textContent || "").replace(/\\s+/g, " ").trim();
+        const titleNode = child.querySelector("p, h4, h3, h5, strong");
+        const tileTitleNorm = normalizeDropKeyPart(titleNode?.textContent || childText.slice(0, 60));
+        if (tileTitleNorm === targetNorm || (tileTitleNorm && tileTitleNorm.startsWith(targetNorm))) {
+          sameNameCount += 1;
+        }
+      }
+    }
+    return sameNameCount > 1 || !targetNorm ? idx + 1 : 0;
+  }
+
+  function buildFullClaimIdentity(button, rewardCard, campaignContainer, fallbackIndex = 0) {
+    const { gameName, categorySlug } = extractGameIdentityForClaim(button, rewardCard, campaignContainer);
+    const baseDropName = extractDropNameForButton(button, rewardCard, campaignContainer, fallbackIndex);
+    const campaignTitle = extractCampaignTitleForClaim(campaignContainer, gameName);
+    const tileSlot = getDuplicateAwareTileSlot(rewardCard, campaignContainer, baseDropName);
+    const dropKey = buildDropKey(gameName, baseDropName, campaignTitle, tileSlot);
+    const displayDropName = tileSlot > 0 ? \`\${baseDropName} #\${tileSlot}\` : baseDropName;
+    return {
+      gameName,
+      categorySlug,
+      campaignTitle,
+      tileSlot,
+      dropName: displayDropName,
+      dropKey,
+    };
+  }
+
   function extractGameIdentityForClaim(button, rewardCard, campaignContainer) {
     const scope = campaignContainer || resolveCampaignContainerForElement(button) || rewardCard;
     const gameLink =
@@ -5712,9 +5792,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       rewardCard?.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]') ||
       rewardCard?.parentElement?.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]');
     const categorySlug = extractSlugFromCategoryLink(gameLink);
-    const linkName = (gameLink?.textContent || "").replace(/\\s+/g, " ").trim();
+    const linkName = (
+      gameLink?.textContent ||
+      gameLink?.querySelector("img[alt]")?.getAttribute("alt") ||
+      ""
+    )
+      .replace(/\\s+/g, " ")
+      .trim();
     if (linkName) return { gameName: linkName, categorySlug };
-    if (categorySlug) return { gameName: categorySlug, categorySlug };
+    if (categorySlug) return { gameName: categorySlug.replace(/-/g, " "), categorySlug };
 
     if (scope) {
       const heading = (scope.querySelector("h1, h2, h3, h4, a")?.textContent || "")
@@ -5932,10 +6018,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!isClaimButtonLabel(getCleanButtonText(btn), btn)) continue;
       const rewardCard = resolveDropCardForButton(btn);
       const campaignContainer = resolveCampaignContainerForElement(btn);
-      const { gameName } = extractGameIdentityForClaim(btn, rewardCard, campaignContainer);
-      const dropName = extractDropNameForButton(btn, rewardCard, campaignContainer, idx);
+      const identity = buildFullClaimIdentity(btn, rewardCard, campaignContainer, idx);
       idx += 1;
-      if (buildDropKey(gameName, dropName) === dropKey) return btn;
+      if (identity.dropKey === dropKey) return btn;
     }
     return null;
   }
@@ -5974,6 +6059,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
 
       if (!button.isConnected) {
+        if (rewardCard) {
+          if (!rewardCard.isConnected) {
+            return { confirmed: true, permanentFailure: false, reason: "card_and_button_removed" };
+          }
+          const cardHasActiveClaim = Array.from(rewardCard.querySelectorAll("button")).some(
+            (b) => !b.disabled && b.getAttribute("aria-disabled") !== "true" && isClaimButtonLabel(getCleanButtonText(b), b)
+          );
+          if (!cardHasActiveClaim) {
+            return { confirmed: true, permanentFailure: false, reason: "card_button_removed" };
+          }
+        }
         if (!findMatchingActiveClaimButton(dropKey)) {
           return { confirmed: true, permanentFailure: false, reason: "button_removed" };
         }
@@ -5999,7 +6095,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (rewardCard) {
         const cardText = (rewardCard.innerText || rewardCard.textContent || "").trim();
-        if (cardText.length <= 500 && CLAIMED_LABEL_RE.test(cardText) && !findMatchingActiveClaimButton(dropKey)) {
+        const cardHasActiveClaim = Array.from(rewardCard.querySelectorAll("button")).some(
+          (b) => !b.disabled && b.getAttribute("aria-disabled") !== "true" && isClaimButtonLabel(getCleanButtonText(b), b)
+        );
+        if (cardText.length <= 500 && CLAIMED_LABEL_RE.test(cardText) && !cardHasActiveClaim) {
           return { confirmed: true, permanentFailure: false, reason: "card_marked_claimed" };
         }
       }
@@ -6042,8 +6141,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return { parsed: false, text: "" };
   }
 
-  async function attemptProtectedDropClaim(button, rewardCard, campaignContainer, gameName, dropName) {
-    const dropKey = buildDropKey(gameName, dropName);
+  async function attemptProtectedDropClaim(button, rewardCard, campaignContainer, gameName, dropName, explicitDropKey = "") {
+    const dropKey = explicitDropKey || buildDropKey(gameName, dropName);
     const now = Date.now();
 
     // Local fast-path checks: already skipped, locked in this tab, or inside 30s cooldown
@@ -6223,14 +6322,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (shouldAutoClaim) {
         for (let i = 0; i < claimCandidates.length; i += 1) {
           const { btn, rewardCard, campaignContainer } = claimCandidates[i];
-          const { gameName } = extractGameIdentityForClaim(btn, rewardCard, campaignContainer);
-          const dropName = extractDropNameForButton(btn, rewardCard, campaignContainer, i);
+          const identity = buildFullClaimIdentity(btn, rewardCard, campaignContainer, i);
           const confirmed = await attemptProtectedDropClaim(
             btn,
             rewardCard,
             campaignContainer,
-            gameName,
-            dropName
+            identity.gameName,
+            identity.dropName,
+            identity.dropKey
           );
           if (confirmed) confirmedAny = true;
         }
@@ -6284,8 +6383,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         const gameLink = container.querySelector('a[href*="/directory/category/"], a[href*="/directory/game/"]');
         if (!gameLink) continue;
-        const gameName = gameLink.textContent.trim();
         const categorySlug = extractSlugFromCategoryLink(gameLink);
+        const gameName =
+          gameLink.textContent.trim() ||
+          (gameLink.querySelector("img[alt]")?.getAttribute("alt") || "").trim() ||
+          categorySlug.replace(/-/g, " ");
         if (!gameName) continue;
 
         const key = categorySlug || gameName.toLowerCase();
@@ -6315,9 +6417,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const activeClaimBtns = Array.from(container.querySelectorAll("button")).filter((btn, btnIdx) => {
           const rewardCard = resolveDropCardForButton(btn);
           if (isOldUnclaimableOrMissedButton(btn, rewardCard, container)) return false;
-          const dropName = extractDropNameForButton(btn, rewardCard, container, btnIdx);
-          const dropKey = buildDropKey(gameName, dropName);
-          return !localSkippedDropKeys.has(dropKey);
+          const identity = buildFullClaimIdentity(btn, rewardCard, container, btnIdx);
+          return !localSkippedDropKeys.has(identity.dropKey);
         });
         if (activeClaimBtns.length > 0) {
           entry.readyToClaimCount += activeClaimBtns.length;
@@ -7886,7 +7987,7 @@ function renderOptionsUpdateStatus(st) {
     }
     return;
   }
-  el.textContent = "Up to date (v" + (st.currentVersion || "1.6.4") + ").";
+  el.textContent = "Up to date (v" + (st.currentVersion || "1.6.5") + ").";
 }
 
 document.getElementById("save-btn").addEventListener("click", async () => {
@@ -8001,7 +8102,7 @@ document.getElementById("checkUpdatesBtn").addEventListener("click", async () =>
 load();
 `;
 
-  const readme = `# DropGuard for Twitch v1.6.4 (Chrome Extension MV3)
+  const readme = `# DropGuard for Twitch v1.6.5 (Chrome Extension MV3)
 
 Automated multi-tab Twitch Drops extension generated by DropGuard Studio.
 
@@ -8143,7 +8244,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
     const { requestId, action, payload } = data;
 
     if (action === "PING") {
-      let version = "1.6.4";
+      let version = "1.6.5";
       try {
         version = chrome.runtime.getManifest().version || version;
       } catch {
@@ -8223,7 +8324,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
   // Announce presence immediately on page load
   postToPage({
     type: "READY",
-    version: chrome.runtime.getManifest().version || "1.6.4",
+    version: chrome.runtime.getManifest().version || "1.6.5",
   });
 })();
 `,
@@ -8245,7 +8346,7 @@ DropGuard is free with zero ads or tracking. If it saves you time farming Twitch
       <aside class="sidebar">
         <div class="brand">
           <span class="brand-name">DropGuard</span>
-          <span id="ext-version" class="brand-ver">v1.6.4</span>
+          <span id="ext-version" class="brand-ver">v1.6.5</span>
         </div>
 
         <nav class="nav" aria-label="Dashboard navigation">
@@ -9725,13 +9826,13 @@ html, body {
           "Update available: v" +
           updateState.latestVersion +
           " (installed v" +
-          (updateState.currentVersion || "1.6.4") +
+          (updateState.currentVersion || "1.6.5") +
           ") — checked " +
           formatRelative(updateState.checkedAt);
       } else {
         statusHint.textContent =
           "Up to date (v" +
-          (updateState.currentVersion || "1.6.4") +
+          (updateState.currentVersion || "1.6.5") +
           ") · checked " +
           formatRelative(updateState.checkedAt);
       }
@@ -9754,7 +9855,7 @@ html, body {
         "DropGuard v" +
           updateState.latestVersion +
           " is available on GitHub (installed: v" +
-          (updateState.currentVersion || "1.6.4") +
+          (updateState.currentVersion || "1.6.5") +
           ")"
       )
     );
@@ -9791,7 +9892,7 @@ html, body {
 
   function render() {
     if (!snapshot) return;
-    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.6.4");
+    document.getElementById("ext-version").textContent = "v" + (snapshot.version || "1.6.5");
     const cfg = snapshot.config || {};
     const quietText = cfg.quietHoursEnabled
       ? " · Quiet " + (cfg.quietHoursStart || "23:00") + "–" + (cfg.quietHoursEnd || "07:00")
@@ -9838,7 +9939,7 @@ html, body {
     } else if (st.status === "update_available") {
       showToast("DropGuard v" + st.latestVersion + " is available!");
     } else {
-      showToast("DropGuard v" + (st.currentVersion || "1.6.4") + " is up to date.");
+      showToast("DropGuard v" + (st.currentVersion || "1.6.5") + " is up to date.");
     }
   }
   document.getElementById("check-updates-btn").addEventListener("click", triggerUpdateCheck);
